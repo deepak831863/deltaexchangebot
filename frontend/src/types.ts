@@ -1,0 +1,256 @@
+export interface Market {
+  id: number
+  symbol: string
+  name: string
+  description: string
+  contract_type?: 'perpetual_futures' | 'futures' | 'spot'
+  category: 'crypto' | 'commodities' | 'stocks' | 'spot'
+  is_rwa: boolean
+  on_testnet?: boolean
+  tags: string[]
+  top_tag: string
+  max_leverage: number
+  default_leverage: number
+  leverage_slider_values: number[]
+  tick_size: number
+  contract_value: number
+  contract_unit_currency: string
+  quoting_asset: string
+  settling_asset: string
+  maker_fee: number
+  taker_fee: number
+  initial_margin: number
+  maintenance_margin: number
+  mark_price: number
+  last_price: number
+  best_bid: number
+  best_ask: number
+  change_24h: number
+  volume_24h: number
+  funding_rate: number
+  trading_status: string
+  sort_priority: number
+  is_favourite: boolean
+  min_size: number
+}
+
+export interface MarketCounts {
+  all: number
+  rwa: number
+  favourites: number
+  crypto: number
+  commodities: number
+  stocks: number
+  spot?: number
+  futures?: number
+}
+
+export interface LiveTick {
+  symbol: string
+  mark_price: number
+  last_price: number
+  change_24h: number
+  best_bid: number
+  best_ask: number
+  volume_24h: number
+  funding_rate: number
+  ts: number
+}
+
+export interface Candle {
+  time: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+}
+
+export interface AppSettings {
+  trading_mode: 'paper' | 'live'
+  testnet: boolean
+  region: 'india' | 'global'
+  active_endpoint: string
+  active_ws_endpoint: string
+  active_profile?: string
+  keys_url?: string
+  env_label: string
+  badge_text: string
+  api_key_masked: string
+  has_keys: boolean
+  has_hedge_short_keys?: boolean
+  hedge_short_key_masked?: string
+  saved_profiles?: Record<string, { has_keys: boolean; api_key_masked: string }>
+  server_ip: string
+  server_ipv6?: string
+  force_ipv4?: boolean
+  daily_max_loss: number
+  max_api_failures: number
+  default_slippage_pct: number
+  auto_paused: boolean
+  auto_pause_reason: string
+  consecutive_api_failures: number
+  paper_balance?: number
+  paper_initial_balance?: number
+}
+
+export interface Preset {
+  id: string
+  name: string
+  description: string
+  symbol: string
+  direction: 'long' | 'short' | 'neutral' | 'hedged'
+  lower_price: number
+  upper_price: number
+  step_size: number
+  grid_count: number
+  contracts_per_grid: number
+  leverage: number
+  margin_mode: 'isolated' | 'cross'
+  open_initial_position: boolean
+  slippage_pct?: number
+  trigger_price?: number | null
+  stop_loss?: number | null
+  take_profit?: number | null
+  is_builtin?: boolean
+}
+
+export interface FinalReport {
+  closed_at: string
+  reason: string
+  exit_price: number
+  lower_price: number
+  upper_price: number
+  grid_count: number
+  bot_mode: string
+  long_realized_pnl: number
+  short_realized_pnl: number
+  total_realized_pnl: number
+  unrealized_pnl: number
+  trading_fees: number
+  slippage_cost: number
+  funding_fees: number
+  net_pnl: number
+  completed_trades: number
+  restart_count: number
+  cycle?: number
+}
+
+export interface WalletBreakdown {
+  mode: string
+  total_balance: number
+  locked_balance: number
+  free_balance: number
+  available: number
+  active_bots: { id: string; symbol: string; status: string; locked: number }[]
+}
+
+export interface BotSummary {
+  id: string
+  name?: string
+  symbol: string
+  mode: 'paper' | 'live'
+  testnet: boolean
+  region: string
+  direction: 'long' | 'short' | 'neutral' | 'hedged'
+  spacing_type?: 'arithmetic' | 'geometric'
+  bot_mode?: 'mode_a' | 'mode_b' | 'mode_c'
+  lower_price: number
+  upper_price: number
+  grid_count: number
+  step_size: number
+  contracts_per_grid: number
+  leverage: number
+  margin_mode: 'isolated' | 'cross'
+  open_initial_position: boolean
+  slippage_pct?: number
+  total_slippage_cost?: number
+  trading_fees?: number
+  funding_fees?: number
+  full_range_notional?: number
+  min_required_margin?: number
+  reserved_margin?: number
+  margin_used?: number
+  allocated_margin: number
+  extra_margin: number
+  actual_investment: number
+  grid_profit: number
+  realized_pnl: number
+  unrealized_pnl: number
+  total_pnl: number
+  net_pnl?: number
+  fills_count: number
+  restart_count?: number
+  position_size: number
+  entry_price: number
+  liquidation_price: number | null
+  long_size?: number
+  long_entry_price?: number
+  long_realized_pnl?: number
+  long_unrealized_pnl?: number
+  long_liq_price?: number | null
+  short_size?: number
+  short_entry_price?: number
+  short_realized_pnl?: number
+  short_unrealized_pnl?: number
+  short_liq_price?: number | null
+  mark_price: number
+  trigger_price: number | null
+  stop_loss: number | null
+  take_profit: number | null
+  max_position: number
+  max_loss_usd?: number | null
+  status: 'running' | 'waiting_trigger' | 'waiting_funds' | 'paused' | 'stopped' | 'error'
+  status_reason?: string
+  final_report?: FinalReport | null
+  cycle_reports?: FinalReport[]
+  started_at: string
+  stopped_at?: string | null
+  tick_size: number
+  contract_value: number
+  maker_fee: number
+}
+
+export interface GridOrder {
+  client_order_id: string
+  exchange_order_id?: string | null
+  bot_id: string
+  symbol: string
+  level_index: number
+  leg?: 'L' | 'S'
+  price: number
+  side: 'buy' | 'sell'
+  size: number
+  filled_size: number
+  reduce_only: boolean
+  post_only: boolean
+  status: 'open' | 'partial' | 'filled' | 'cancelled' | 'rejected'
+  created_at: string
+  updated_at: string
+  reject_reason?: string
+}
+
+export interface BotFill {
+  id: string
+  bot_id: string
+  symbol: string
+  client_order_id: string
+  side: 'buy' | 'sell'
+  expected_price?: number
+  price: number
+  slippage_cost?: number
+  size: number
+  fee: number
+  realized_pnl: number
+  level_index: number
+  leg?: 'L' | 'S'
+  timestamp: string
+}
+
+export interface PortfolioSnapshot {
+  timestamp: string
+  time: number
+  grid_profit: number
+  total_pnl: number
+  running_count: number
+}

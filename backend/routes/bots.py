@@ -1,0 +1,597 @@
+import uuid
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from backend.db import get_db, utcnow_iso
+from backend.delta_client import DeltaApiError
+from backend.dual_grid_engine import seed_hedged_orders, stop_hedged_paper_bot
+from backend.grid_math import (
+    calculate_full_range_cost,
+    calculate_required_margin,
+    estimate_liquidation_price,
+    linspace_levels,
+    snap_price,
+    validate_grid_config,
+)
+from backend.market_service import market_service
+from backend.paper_engine import seed_bot_orders, stop_paper_bot
+from backend.safety import get_available_balance, get_wallet_breakdown, is_trading_paused, record_event
+from backend.security import get_current_user
+from backend.worker import bot_worker, start_live_bot_orders, start_live_hedged_bot_orders, stop_live_bot, stop_live_hedged_bot
+
+router = APIRouter(prefix="/api", tags=["bots"], dependencies=[Depends(get_current_user)])
+
+
+def _strip_id(doc: dict[str, Any]) -> dict[str, Any]:
+    out = dict(doc)
+    out.pop("_id", None)
+    return out
+
+
+class CreateBotBody(BaseModel):
+    symbol: str
+    direction: str = Field("long", pattern="^(long|short|neutral|hedged)$")
+    lower_price: float = Field(..., gt=0)
+    upper_price: float = Field(..., gt=0)
+    grid_count: int = Field(..., ge=2, le=1000)
+    contracts_per_grid: int = Field(1, ge=1)
+    investment: float = Field(..., gt=0)
+    leverage: int = Field(2, ge=1)
+    margin_mode: str = Field("isolated", pattern="^(isolated|cross)$")
+    spacing_type: str = Field("arithmetic", pattern="^(arithmetic|geometric)$")
+    bot_mode: str = Field("mode_c", pattern="^(mode_a|mode_b|mode_c)$")
+    auto_reserve: bool = True
+    open_initial_position: bool = False
+    trigger_price: float | None = Field(None, gt=0)
+    stop_loss: float | None = Field(None, gt=0)
+    take_profit: float | None = Field(None, gt=0)
+    max_position: int | None = Field(None, ge=1)
+    max_loss_usd: float | None = Field(None, gt=0)
+    slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
+    queue_if_insufficient_funds: bool = False
+
+
+class AddWalletFundsBody(BaseModel):
+    amount: float = Field(..., gt=0)
+
+
+class BulkRwaBody(BaseModel):
+    direction: str = Field("long", pattern="^(long|short|neutral)$")
+    range_pct: float = Field(5.0, ge=0.5, le=50.0)
+    grid_count: int = Field(10, ge=2, le=200)
+    contracts_per_grid: int = Field(1, ge=1)
+    leverage: int = Field(2, ge=1, le=50)
+    margin_mode: str = Field("isolated", pattern="^(isolated|cross)$")
+    open_initial_position: bool = False
+    slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
+
+
+class StopBotBody(BaseModel):
+    close_position: bool = True
+
+
+class AddMarginBody(BaseModel):
+    amount: float = Field(..., gt=0)
+
+
+class SavePresetBody(BaseModel):
+    name: str = Field(..., min_length=2, max_length=80)
+    description: str = ""
+    symbol: str
+    direction: str = Field("long", pattern="^(long|short|neutral|hedged)$")
+    lower_price: float = Field(..., gt=0)
+    upper_price: float = Field(..., gt=0)
+    grid_count: int = Field(..., ge=2, le=1000)
+    contracts_per_grid: int = Field(1, ge=1)
+    leverage: int = Field(2, ge=1)
+    margin_mode: str = Field("isolated", pattern="^(isolated|cross)$")
+    open_initial_position: bool = False
+    slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
+    trigger_price: float | None = Field(None, gt=0)
+    stop_loss: float | None = Field(None, gt=0)
+    take_profit: float | None = Field(None, gt=0)
+
+
+@router.get("/presets")
+async def list_presets():
+    db = get_db()
+    rows = await db.presets.find({}).sort("created_at", -1).to_list(length=100)
+    return {"presets": [_strip_id(r) for r in rows]}
+
+
+@router.post("/presets")
+async def create_preset(body: SavePresetBody):
+    if body.upper_price <= body.lower_price:
+        raise HTTPException(status_code=400, detail="Upper price must be greater than lower price")
+    db = get_db()
+    step = (body.upper_price - body.lower_price) / body.grid_count
+    doc = {
+        "id": f"preset-{uuid.uuid4().hex[:10]}",
+        "name": body.name.strip(),
+        "description": body.description.strip(),
+        "symbol": body.symbol.upper(),
+        "direction": body.direction,
+        "lower_price": body.lower_price,
+        "upper_price": body.upper_price,
+        "step_size": round(step, 6),
+        "grid_count": body.grid_count,
+        "contracts_per_grid": body.contracts_per_grid,
+        "leverage": body.leverage,
+        "margin_mode": body.margin_mode,
+        "open_initial_position": body.open_initial_position,
+        "slippage_pct": float(body.slippage_pct),
+        "trigger_price": body.trigger_price,
+        "stop_loss": body.stop_loss,
+        "take_profit": body.take_profit,
+        "is_builtin": False,
+        "created_at": utcnow_iso(),
+        "updated_at": utcnow_iso(),
+    }
+    await db.presets.insert_one(doc)
+    return _strip_id(doc)
+
+
+@router.put("/presets/{preset_id}")
+async def update_preset(preset_id: str, body: SavePresetBody):
+    if body.upper_price <= body.lower_price:
+        raise HTTPException(status_code=400, detail="Upper price must be greater than lower price")
+    db = get_db()
+    existing = await db.presets.find_one({"id": preset_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    step = (body.upper_price - body.lower_price) / body.grid_count
+    patch = {
+        "name": body.name.strip(),
+        "description": body.description.strip(),
+        "symbol": body.symbol.upper(),
+        "direction": body.direction,
+        "lower_price": body.lower_price,
+        "upper_price": body.upper_price,
+        "step_size": round(step, 6),
+        "grid_count": body.grid_count,
+        "contracts_per_grid": body.contracts_per_grid,
+        "leverage": body.leverage,
+        "margin_mode": body.margin_mode,
+        "open_initial_position": body.open_initial_position,
+        "slippage_pct": float(body.slippage_pct),
+        "trigger_price": body.trigger_price,
+        "stop_loss": body.stop_loss,
+        "take_profit": body.take_profit,
+        "updated_at": utcnow_iso(),
+    }
+    await db.presets.update_one({"id": preset_id}, {"$set": patch})
+    updated = await db.presets.find_one({"id": preset_id})
+    return _strip_id(updated or existing)
+
+
+@router.delete("/presets/{preset_id}")
+async def delete_preset(preset_id: str):
+    db = get_db()
+    existing = await db.presets.find_one({"id": preset_id})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    if existing.get("is_builtin"):
+        raise HTTPException(status_code=400, detail="Built-in preset cannot be deleted")
+    await db.presets.delete_one({"id": preset_id})
+    return {"ok": True, "id": preset_id}
+
+
+@router.get("/bots/balance")
+async def get_balance():
+    return await get_wallet_breakdown()
+
+
+@router.post("/bots/wallet/add")
+async def add_paper_wallet_funds(body: AddWalletFundsBody):
+    """Add funds to the paper wallet and immediately auto-start any waiting_funds bots that now qualify."""
+    db = get_db()
+    await db.paper_wallet.update_one(
+        {"_id": "paper_usdt"},
+        {"$inc": {"balance": float(body.amount)}, "$set": {"updated_at": utcnow_iso()}},
+        upsert=True,
+    )
+    activated = await bot_worker.activate_waiting_funds_bots()
+    wb = await get_wallet_breakdown("paper")
+    await record_event(
+        "info",
+        "wallet_funded",
+        f"Added ${body.amount:.2f} to paper wallet (free: ${wb['free_balance']:.2f}, auto-started: {activated})",
+    )
+    wb["activated_bots"] = activated
+    return wb
+
+
+@router.get("/bots")
+async def list_bots():
+    db = get_db()
+    rows = await db.bots.find({}).sort("started_at", -1).to_list(length=500)
+    return {
+        "bots": [_strip_id(r) for r in rows],
+        "ws_status": bot_worker.ws_status,
+    }
+
+
+@router.post("/bots")
+async def create_bot(body: CreateBotBody):
+    paused, reason = await is_trading_paused()
+    if paused:
+        raise HTTPException(status_code=400, detail=f"Trading paused: {reason}")
+
+    db = get_db()
+    cfg = await db.settings.find_one({"_id": "app_settings"}) or {}
+    mode = cfg.get("trading_mode", "paper")
+    testnet = bool(cfg.get("testnet", True))
+    region = cfg.get("region", "india")
+
+    market = await market_service.get_market(body.symbol)
+    if not market:
+        raise HTTPException(status_code=404, detail=f"Market '{body.symbol}' not found")
+
+    wb = await get_wallet_breakdown(mode)
+    available = float(wb["free_balance"])
+    check = validate_grid_config(
+        lower_price=body.lower_price,
+        upper_price=body.upper_price,
+        grid_count=body.grid_count,
+        contracts_per_grid=body.contracts_per_grid,
+        leverage=body.leverage,
+        max_leverage=int(market["max_leverage"]),
+        investment=body.investment,
+        available_balance=available,
+        tick_size=float(market["tick_size"]),
+        contract_value=float(market["contract_value"]),
+        min_size=int(market.get("min_size", 1)),
+        direction=body.direction,
+        spacing_type=body.spacing_type,
+        allow_queue_insufficient=body.queue_if_insufficient_funds,
+    )
+    if not check["valid"]:
+        raise HTTPException(status_code=400, detail=" ".join(check["errors"]))
+
+    levels = check["levels"]
+    min_margin = check["min_margin"]
+    full_notional = check["full_range_notional"]
+    shortfall = check["shortfall"]
+    insufficient = bool(check["insufficient_funds"])
+    extra_margin = max(0.0, body.investment - min_margin)
+    bot_id = uuid.uuid4().hex[:12]
+    mark_price = float(market["mark_price"] or 0.0)
+    max_pos = body.max_position or (body.grid_count * body.contracts_per_grid * 2)
+    now_iso = utcnow_iso()
+
+    if insufficient and body.queue_if_insufficient_funds:
+        initial_status = "waiting_funds"
+        reserved_margin = 0.0
+        status_reason = f"Waiting for funds: need ${max(min_margin, body.investment):.2f}, free ${available:.2f} (shortfall ${shortfall:.2f})"
+    else:
+        initial_status = "waiting_trigger" if body.trigger_price else "running"
+        reserved_margin = round(body.investment, 6)
+        status_reason = ""
+
+    liq = estimate_liquidation_price(
+        mark_price or ((body.lower_price + body.upper_price) / 2),
+        body.leverage,
+        "long" if body.direction == "hedged" else body.direction,
+        float(market.get("maintenance_margin", 0.5)),
+    )
+
+    doc: dict[str, Any] = {
+        "id": bot_id,
+        "symbol": market["symbol"],
+        "product_id": market["id"],
+        "mode": mode,
+        "testnet": testnet,
+        "region": region,
+        "direction": body.direction,
+        "spacing_type": body.spacing_type,
+        "bot_mode": body.bot_mode,
+        "lower_price": body.lower_price,
+        "upper_price": body.upper_price,
+        "levels": levels,
+        "grid_count": body.grid_count,
+        "step_size": check["step_size"],
+        "contracts_per_grid": body.contracts_per_grid,
+        "leverage": body.leverage,
+        "margin_mode": body.margin_mode,
+        "auto_reserve": body.auto_reserve,
+        "open_initial_position": body.open_initial_position,
+        "slippage_pct": float(body.slippage_pct),
+        "total_slippage_cost": 0.0,
+        "trading_fees": 0.0,
+        "funding_fees": 0.0,
+        "full_range_notional": round(full_notional, 6),
+        "min_required_margin": round(min_margin, 6),
+        "reserved_margin": reserved_margin,
+        "allocated_margin": round(min_margin, 6),
+        "extra_margin": round(extra_margin, 6),
+        "actual_investment": round(body.investment, 6),
+        "margin_used": 0.0,
+        "grid_profit": 0.0,
+        "realized_pnl": 0.0,
+        "unrealized_pnl": 0.0,
+        "total_pnl": 0.0,
+        "net_pnl": 0.0,
+        "fills_count": 0,
+        "restart_count": 0,
+        "position_size": 0,
+        "entry_price": 0.0,
+        "liquidation_price": round(liq, 6) if liq else None,
+        # Independent Long & Short tracking for Hedged Mode
+        "long_size": 0,
+        "long_entry_price": 0.0,
+        "long_realized_pnl": 0.0,
+        "long_unrealized_pnl": 0.0,
+        "long_liq_price": None,
+        "short_size": 0,
+        "short_entry_price": 0.0,
+        "short_realized_pnl": 0.0,
+        "short_unrealized_pnl": 0.0,
+        "short_liq_price": None,
+        "mark_price": mark_price,
+        "trigger_price": body.trigger_price,
+        "stop_loss": body.stop_loss,
+        "take_profit": body.take_profit,
+        "max_position": max_pos,
+        "max_loss_usd": body.max_loss_usd,
+        "tick_size": float(market["tick_size"]),
+        "contract_value": float(market["contract_value"]),
+        "maker_fee": float(market["maker_fee"]),
+        "taker_fee": float(market["taker_fee"]),
+        "maintenance_margin": float(market.get("maintenance_margin", 0.5)),
+        "status": initial_status,
+        "status_reason": status_reason,
+        "final_report": None,
+        "cycle_reports": [],
+        "pnl_settled_to_wallet": False,
+        "started_at": now_iso,
+        "stopped_at": None,
+        "updated_at": now_iso,
+    }
+    await db.bots.insert_one(doc)
+
+    placement_info: dict[str, Any] | None = None
+    if initial_status == "running" and mark_price > 0:
+        if mode == "paper":
+            if body.direction == "hedged":
+                cnt = await seed_hedged_orders(doc, mark_price)
+                placement_info = {"placed": cnt, "failed": 0, "errors": [], "endpoint": "paper"}
+            else:
+                orders_created = await seed_bot_orders(doc, mark_price)
+                placement_info = {"placed": len(orders_created), "failed": 0, "errors": [], "endpoint": "paper"}
+        else:
+            try:
+                if body.direction == "hedged":
+                    placement_info = await start_live_hedged_bot_orders(doc, mark_price)
+                else:
+                    placement_info = await start_live_bot_orders(doc, mark_price)
+            except DeltaApiError as exc:
+                await db.bots.update_one(
+                    {"id": bot_id},
+                    {"$set": {"status": "error", "status_reason": exc.message, "reserved_margin": 0.0, "updated_at": utcnow_iso()}},
+                )
+                raise HTTPException(status_code=400, detail=f"Delta rejected bot orders: {exc.message}")
+
+            if placement_info["placed"] == 0:
+                err_txt = "; ".join(placement_info["errors"]) or "No orders were accepted by Delta Exchange (check price range, balance, or post-only distance)."
+                await db.bots.update_one(
+                    {"id": bot_id},
+                    {"$set": {"status": "error", "status_reason": err_txt, "reserved_margin": 0.0, "updated_at": utcnow_iso()}},
+                )
+                raise HTTPException(status_code=400, detail=f"0 orders placed on Delta: {err_txt}")
+
+    await record_event(
+        "info",
+        "bot_created",
+        f"Created {mode} {body.direction} ({body.bot_mode}) grid bot on {market['symbol']} [{initial_status}] placed={(placement_info or {}).get('placed', 0)}",
+        bot_id=bot_id,
+    )
+    fresh = await db.bots.find_one({"id": bot_id})
+    out = _strip_id(fresh or doc)
+    out["order_placement"] = placement_info
+    return out
+
+
+async def _build_bulk_rwa_plan(body: BulkRwaBody) -> dict[str, Any]:
+    data = await market_service.get_markets(force_refresh=False)
+    rwa_markets = [m for m in data["markets"] if m["is_rwa"]]
+    db = get_db()
+    cfg = await db.settings.find_one({"_id": "app_settings"}) or {}
+    mode = cfg.get("trading_mode", "paper")
+    available = await get_available_balance(mode)
+
+    bots: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    total_margin = 0.0
+
+    for m in rwa_markets:
+        sym = m["symbol"]
+        mp = float(m["mark_price"] or 0.0)
+        if mp <= 0:
+            skipped.append({"symbol": sym, "reason": "No live mark price available"})
+            continue
+        if m.get("trading_status") != "operational":
+            skipped.append({"symbol": sym, "reason": f"Market status is {m.get('trading_status')}"})
+            continue
+        lev = min(body.leverage, int(m["max_leverage"]))
+        tick = float(m["tick_size"] or 0.01)
+        low = snap_price(max(tick, mp * (1 - body.range_pct / 100.0)), tick)
+        high = snap_price(mp * (1 + body.range_pct / 100.0), tick)
+        if high <= low:
+            skipped.append({"symbol": sym, "reason": "Range too narrow for market tick size"})
+            continue
+        levels = linspace_levels(low, high, body.grid_count, tick)
+        margin_needed = calculate_required_margin(
+            levels, body.contracts_per_grid, float(m["contract_value"]), lev
+        )
+        total_margin += margin_needed
+        bots.append({
+            "symbol": sym,
+            "name": m["name"],
+            "mark_price": mp,
+            "lower_price": low,
+            "upper_price": high,
+            "grid_count": body.grid_count,
+            "leverage": lev,
+            "contracts_per_grid": body.contracts_per_grid,
+            "margin_needed": round(margin_needed, 4),
+        })
+
+    return {
+        "bots": bots,
+        "skipped": skipped,
+        "total_margin_needed": round(total_margin, 4),
+        "available_balance": round(available, 4),
+        "can_proceed": len(bots) > 0 and total_margin <= available,
+    }
+
+
+@router.post("/bots/bulk-rwa/preview")
+async def bulk_rwa_preview(body: BulkRwaBody):
+    return await _build_bulk_rwa_plan(body)
+
+
+@router.post("/bots/bulk-rwa/create")
+async def bulk_rwa_create(body: BulkRwaBody):
+    plan = await _build_bulk_rwa_plan(body)
+    if not plan["can_proceed"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot proceed: need ${plan['total_margin_needed']:.2f} margin, have ${plan['available_balance']:.2f}.",
+        )
+
+    created = []
+    skipped = list(plan["skipped"])
+    for item in plan["bots"]:
+        try:
+            bot = await create_bot(
+                CreateBotBody(
+                    symbol=item["symbol"],
+                    direction=body.direction,
+                    lower_price=item["lower_price"],
+                    upper_price=item["upper_price"],
+                    grid_count=item["grid_count"],
+                    contracts_per_grid=body.contracts_per_grid,
+                    investment=max(item["margin_needed"] * 1.01, item["margin_needed"] + 0.01),
+                    leverage=item["leverage"],
+                    margin_mode=body.margin_mode,
+                    auto_reserve=False,
+                    open_initial_position=body.open_initial_position,
+                    slippage_pct=body.slippage_pct,
+                )
+            )
+            created.append(bot["id"])
+        except Exception as exc:
+            skipped.append({"symbol": item["symbol"], "reason": str(exc)})
+
+    return {
+        "created_count": len(created),
+        "created_ids": created,
+        "skipped_count": len(skipped),
+        "skipped": skipped,
+    }
+
+
+@router.get("/bots/{bot_id}")
+async def get_bot_detail(bot_id: str):
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    open_orders = await db.grid_orders.find(
+        {"bot_id": bot_id, "status": {"$in": ["open", "partial"]}}
+    ).sort("price", -1).to_list(length=2000)
+    fills = await db.fills.find({"bot_id": bot_id}).sort("timestamp", -1).to_list(length=500)
+    return {
+        "bot": _strip_id(bot),
+        "levels": bot.get("levels", []),
+        "open_orders": [_strip_id(o) for o in open_orders],
+        "fills": [_strip_id(f) for f in fills],
+    }
+
+
+@router.post("/bots/{bot_id}/stop")
+async def stop_bot(bot_id: str, body: StopBotBody):
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.get("status") == "stopped":
+        return {"ok": True, "already_stopped": True}
+
+    prices = await market_service.get_live_prices([bot["symbol"]])
+    mp = prices.get(bot["symbol"], float(bot.get("mark_price") or 0))
+    if bot.get("mode") == "paper":
+        if bot.get("direction") == "hedged":
+            await stop_hedged_paper_bot(bot, mark_price=mp, reason="manual_stop", close_positions=body.close_position)
+        else:
+            await stop_paper_bot(bot, close_position=body.close_position, mark_price=mp, reason="manual_stop")
+    else:
+        if bot.get("direction") == "hedged":
+            await stop_live_hedged_bot(bot, close_position=body.close_position, reason="manual_stop")
+        else:
+            await stop_live_bot(bot, close_position=body.close_position, reason="manual_stop")
+    return {"ok": True}
+
+
+@router.post("/bots/{bot_id}/add-margin")
+async def add_margin(bot_id: str, body: AddMarginBody):
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.get("status") not in ("running", "waiting_trigger", "paused"):
+        raise HTTPException(status_code=400, detail="Can only add margin to an active bot")
+
+    available = await get_available_balance(bot["mode"])
+    if body.amount > available:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Insufficient balance (${available:.2f} available, requested ${body.amount:.2f})",
+        )
+
+    await db.bots.update_one(
+        {"id": bot_id},
+        {
+            "$inc": {
+                "extra_margin": body.amount,
+                "actual_investment": body.amount,
+                "reserved_margin": body.amount,
+            },
+            "$set": {"updated_at": utcnow_iso()},
+        },
+    )
+    await record_event("info", "margin_added", f"Added ${body.amount:.2f} margin to {bot['symbol']}", bot_id=bot_id)
+    fresh = await db.bots.find_one({"id": bot_id})
+    return _strip_id(fresh or bot)
+
+
+@router.post("/bots/stop-all")
+async def stop_all_bots(body: StopBotBody):
+    db = get_db()
+    active = await db.bots.find(
+        {"status": {"$in": ["running", "waiting_trigger", "waiting_funds", "paused"]}}
+    ).to_list(length=500)
+    prices = await market_service.get_live_prices([b["symbol"] for b in active]) if active else {}
+    stopped = 0
+    for b in active:
+        mp = prices.get(b["symbol"], float(b.get("mark_price") or 0))
+        if b.get("status") == "waiting_funds":
+            await db.bots.update_one(
+                {"id": b["id"]},
+                {"$set": {"status": "stopped", "status_reason": "emergency_stop_all", "stopped_at": utcnow_iso()}},
+            )
+        elif b.get("mode") == "paper":
+            if b.get("direction") == "hedged":
+                await stop_hedged_paper_bot(b, mark_price=mp, reason="emergency_stop_all", close_positions=body.close_position)
+            else:
+                await stop_paper_bot(b, close_position=body.close_position, mark_price=mp, reason="emergency_stop_all")
+        else:
+            if b.get("direction") == "hedged":
+                await stop_live_hedged_bot(b, close_position=body.close_position, reason="emergency_stop_all")
+            else:
+                await stop_live_bot(b, close_position=body.close_position, reason="emergency_stop_all")
+        stopped += 1
+    await record_event("critical", "stop_all", f"Emergency Stop All halted {stopped} bot(s)")
+    return {"ok": True, "stopped_count": stopped}

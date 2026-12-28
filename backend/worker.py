@@ -1,0 +1,1058 @@
+import asyncio
+import time
+import uuid
+from typing import Any
+
+from backend.bot_engine import (
+    apply_fill_to_position,
+    check_stop_loss_take_profit,
+    compute_unrealized_pnl,
+    next_order_after_fill,
+    plan_initial_orders,
+)
+from backend.config import env_profile_key, resolve_delta_endpoints
+from backend.db import get_db, utcnow_iso
+from backend.delta_client import DeltaApiError, DeltaClient
+from backend.delta_ws import DeltaWebSocketClient
+from backend.grid_math import (
+    apply_slippage_price,
+    estimate_liquidation_price,
+    format_price_str,
+    is_bot_client_order_id,
+    make_client_order_id,
+)
+from backend.logging_setup import conn_log, errors_log, fills_log, orders_log, pnl_log
+from backend.dual_grid_engine import (
+    compute_hedged_net_pnl,
+    make_hedge_client_order_id,
+    seed_hedged_orders,
+    stop_hedged_paper_bot,
+    tick_hedged_paper_bot,
+    _build_final_report,
+)
+from backend.live_prices import live_price_hub
+from backend.market_service import market_service
+from backend.paper_engine import seed_bot_orders, stop_paper_bot, tick_paper_bot
+from backend.safety import check_daily_loss_limit, check_max_position, get_available_balance, is_trading_paused, record_event
+from backend.security import decrypt_secret
+
+
+class BotWorker:
+    """24/7 background worker driving Paper bots and Live/Testnet bots."""
+
+    def __init__(self) -> None:
+        self._stop = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._ws: DeltaWebSocketClient | None = None
+        self._ws_key: str = ""
+        self._last_reconcile = 0.0
+        self._last_snapshot = 0.0
+        self.ws_status = "Live stream idle (no live bots)"
+
+    def start(self) -> None:
+        if self._task and not self._task.done():
+            return
+        self._stop.clear()
+        self._task = asyncio.create_task(self._main_loop())
+        conn_log.info("BotWorker started")
+
+    async def shutdown(self) -> None:
+        """Stop background tasks cleanly. NEVER cancel live exchange orders on Ctrl+C."""
+        self._stop.set()
+        if self._ws:
+            await self._ws.stop()
+            self._ws = None
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        conn_log.info("BotWorker stopped cleanly; live exchange orders left active")
+
+    async def _ensure_ws(self, live_bots: list[dict[str, Any]]) -> None:
+        if not live_bots:
+            if self._ws:
+                await self._ws.stop()
+                self._ws = None
+                self._ws_key = ""
+            self.ws_status = "Live stream idle (no live bots)"
+            return
+
+        db = get_db()
+        cfg = await db.settings.find_one({"_id": "app_settings"}) or {}
+        region = cfg.get("region", "india")
+        testnet = bool(cfg.get("testnet", True))
+        profile = env_profile_key(region, testnet)
+        prof_data = (cfg.get("key_profiles") or {}).get(profile) or {}
+        key_enc = prof_data.get("api_key_enc") or ""
+        sec_enc = prof_data.get("api_secret_enc") or ""
+        masked = prof_data.get("api_key_masked") or ""
+        if (not key_enc or not sec_enc) and not prof_data and cfg.get("api_key_enc") and cfg.get("api_secret_enc"):
+            if cfg.get("legacy_key_profile", "india_live") == profile:
+                key_enc = cfg["api_key_enc"]
+                sec_enc = cfg["api_secret_enc"]
+                masked = cfg.get("api_key_masked", "")
+        if not key_enc or not sec_enc:
+            self.ws_status = "Live stream idle (no API keys)"
+            return
+
+        ep = resolve_delta_endpoints(region, testnet)
+        ws_key = f"{ep['ws']}|{masked}"
+        if self._ws and self._ws_key == ws_key:
+            self.ws_status = self._ws.status_text
+            return
+
+        if self._ws:
+            await self._ws.stop()
+
+        api_key = decrypt_secret(key_enc)
+        api_secret = decrypt_secret(sec_enc)
+        self._ws = DeltaWebSocketClient(
+            ws_url=ep["ws"],
+            api_key=api_key,
+            api_secret=api_secret,
+            on_event=self._handle_ws_event,
+        )
+        self._ws_key = ws_key
+        self._ws.start()
+        self.ws_status = self._ws.status_text
+
+    async def _handle_ws_event(self, msg: dict[str, Any]) -> None:
+        msg_type = str(msg.get("type") or "")
+        if msg_type == "orders":
+            order = msg.get("order") or msg
+            cid = str(order.get("client_order_id") or "")
+            if is_bot_client_order_id(cid):
+                await self._sync_live_order_state(order)
+        elif msg_type == "v2/user_trades":
+            trade = msg.get("trade") or msg
+            cid = str(trade.get("client_order_id") or "")
+            if is_bot_client_order_id(cid):
+                await self._handle_live_fill(trade)
+
+    async def _sync_live_order_state(self, order: dict[str, Any]) -> None:
+        db = get_db()
+        cid = str(order.get("client_order_id") or "")
+        state = str(order.get("state") or "").lower()
+        local = await db.grid_orders.find_one({"client_order_id": cid})
+        if not local:
+            return
+        if state in ("cancelled", "rejected"):
+            await db.grid_orders.update_one(
+                {"client_order_id": cid},
+                {
+                    "$set": {
+                        "status": state,
+                        "reject_reason": str(order.get("cancellation_reason") or ""),
+                        "updated_at": utcnow_iso(),
+                    }
+                },
+            )
+        elif state in ("closed", "filled"):
+            await self._handle_live_fill({
+                "client_order_id": cid,
+                "price": order.get("average_fill_price") or order.get("limit_price") or local["price"],
+                "size": order.get("size") or local["size"],
+                "side": order.get("side") or local["side"],
+                "commission": 0.0,
+            })
+
+    async def _handle_live_fill(self, trade: dict[str, Any]) -> None:
+        db = get_db()
+        cid = str(trade.get("client_order_id") or "")
+        local = await db.grid_orders.find_one({"client_order_id": cid})
+        if not local or local.get("status") == "filled":
+            return
+        bot = await db.bots.find_one({"id": local["bot_id"]})
+        if not bot or bot.get("status") != "running":
+            return
+
+        now_iso = utcnow_iso()
+        fill_price = float(trade.get("price") or local["price"])
+        fill_size = int(float(trade.get("size") or local["size"]))
+        fee = float(trade.get("commission") or 0.0)
+        side = str(trade.get("side") or local["side"]).lower()
+        cv = float(bot.get("contract_value", 1.0))
+
+        # Handle partial fills carefully
+        prev_filled = int(local.get("filled_size", 0))
+        new_filled = min(int(local["size"]), prev_filled + fill_size)
+        is_complete = new_filled >= int(local["size"])
+
+        await db.grid_orders.update_one(
+            {"client_order_id": cid},
+            {
+                "$set": {
+                    "filled_size": new_filled,
+                    "status": "filled" if is_complete else "partial",
+                    "updated_at": now_iso,
+                }
+            },
+        )
+
+        pos_size, entry_price, delta_rpnl = apply_fill_to_position(
+            int(bot.get("position_size", 0)),
+            float(bot.get("entry_price", 0.0)),
+            side,
+            fill_price,
+            fill_size,
+            cv,
+        )
+        realized_pnl = float(bot.get("realized_pnl", 0.0)) + delta_rpnl - fee
+        grid_profit = float(bot.get("grid_profit", 0.0)) + (max(0.0, delta_rpnl - fee) if delta_rpnl > 0 else 0.0)
+
+        await db.fills.insert_one({
+            "id": uuid.uuid4().hex[:16],
+            "bot_id": bot["id"],
+            "symbol": bot["symbol"],
+            "client_order_id": cid,
+            "side": side,
+            "price": fill_price,
+            "size": fill_size,
+            "fee": round(fee, 6),
+            "realized_pnl": round(delta_rpnl, 6),
+            "level_index": int(local["level_index"]),
+            "timestamp": now_iso,
+        })
+        await db.bots.update_one(
+            {"id": bot["id"]},
+            {
+                "$set": {
+                    "position_size": pos_size,
+                    "entry_price": round(entry_price, 6),
+                    "realized_pnl": round(realized_pnl, 6),
+                    "grid_profit": round(grid_profit, 6),
+                    "fills_count": int(bot.get("fills_count", 0)) + 1,
+                    "updated_at": now_iso,
+                }
+            },
+        )
+        fills_log.info("[LIVE] FILL %s L%d %s %d @ %s rpnl=%.5f", bot["symbol"], local["level_index"], side, fill_size, fill_price, delta_rpnl)
+
+        if is_complete:
+            await self._place_live_replacement(bot, int(local["level_index"]), side, int(local["size"]))
+
+    async def _place_live_replacement(self, bot: dict[str, Any], filled_idx: int, filled_side: str, filled_size: int) -> None:
+        paused, _ = await is_trading_paused()
+        if paused:
+            return
+        db = get_db()
+        open_orders = await db.grid_orders.find(
+            {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
+            {"level_index": 1},
+        ).to_list(length=2000)
+        occupied = {int(o["level_index"]) for o in open_orders}
+
+        nxt = next_order_after_fill(
+            bot["levels"], filled_idx, filled_side, bot["direction"], filled_size, occupied
+        )
+        if not nxt:
+            return
+        if not nxt.reduce_only:
+            if not check_max_position(int(bot.get("position_size", 0)), nxt.side, nxt.size, int(bot.get("max_position", 0))):
+                return
+            bal = await get_available_balance("live")
+            needed = (nxt.price * nxt.size * float(bot.get("contract_value", 1.0))) / max(1, int(bot["leverage"]))
+            if bal < needed:
+                errors_log.warning("[LIVE] Insufficient balance for replacement order on %s (need %.2f, have %.2f)", bot["symbol"], needed, bal)
+                return
+
+        try:
+            client = await DeltaClient.from_settings(require_keys=True)
+            cid = make_client_order_id(bot["id"], nxt.level_index, nxt.side)
+            res = await client.place_order(
+                product_id=int(bot["product_id"]),
+                size=nxt.size,
+                side=nxt.side,
+                order_type="limit_order",
+                limit_price=format_price_str(nxt.price, float(bot["tick_size"])),
+                post_only=True,
+                reduce_only=nxt.reduce_only,
+                client_order_id=cid,
+            )
+            now_iso = utcnow_iso()
+            await db.grid_orders.insert_one({
+                "client_order_id": cid,
+                "exchange_order_id": str(res.get("id") or ""),
+                "bot_id": bot["id"],
+                "symbol": bot["symbol"],
+                "level_index": nxt.level_index,
+                "price": nxt.price,
+                "side": nxt.side,
+                "size": nxt.size,
+                "filled_size": 0,
+                "reduce_only": nxt.reduce_only,
+                "post_only": True,
+                "status": "open",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
+            orders_log.info("[LIVE] REPLACE %s L%d %s %d @ %s cid=%s exid=%s", bot["symbol"], nxt.level_index, nxt.side, nxt.size, nxt.price, cid, res.get("id"))
+        except DeltaApiError as exc:
+            errors_log.warning("[LIVE] Replacement order rejected on %s L%d: %s", bot["symbol"], nxt.level_index, exc.message)
+
+    async def reconcile_live_bots(self, live_bots: list[dict[str, Any]], prices: dict[str, float]) -> None:
+        """15s REST reconciliation safety net & restart recovery without duplicates."""
+        if not live_bots:
+            return
+        db = get_db()
+        try:
+            client = await DeltaClient.from_settings(require_keys=True, role="primary")
+            remote_orders = await client.get_open_orders()
+            remote_positions = await client.get_positions()
+            remote_fills = await client.get_fills(page_size=100)
+        except DeltaApiError as exc:
+            errors_log.warning("Reconcile skipped: %s", exc.message)
+            return
+
+        # If any active live bot is hedged (dual sub-account), also fetch Short sub-account state
+        has_hedged = any(b.get("direction") == "hedged" for b in live_bots)
+        short_positions_by_pid: dict[int, dict[str, Any]] = {}
+        short_orders_by_cid: dict[str, dict[str, Any]] = {}
+        if has_hedged:
+            try:
+                short_client = await DeltaClient.from_settings(require_keys=True, role="hedge_short")
+                s_orders = await short_client.get_open_orders()
+                s_pos = await short_client.get_positions()
+                short_orders_by_cid = {str(o.get("client_order_id")): o for o in s_orders if is_bot_client_order_id(o.get("client_order_id"))}
+                short_positions_by_pid = {int(p.get("product_id")): p for p in s_pos if p.get("product_id") is not None}
+            except DeltaApiError as exc:
+                errors_log.warning("Short sub-account reconcile skipped: %s", exc.message)
+
+        remote_by_cid = {
+            str(o.get("client_order_id")): o
+            for o in remote_orders
+            if is_bot_client_order_id(o.get("client_order_id"))
+        }
+        fills_by_cid: dict[str, list[dict[str, Any]]] = {}
+        for f in remote_fills:
+            cid = str(f.get("client_order_id") or "")
+            if is_bot_client_order_id(cid):
+                fills_by_cid.setdefault(cid, []).append(f)
+        pos_by_pid = {int(p.get("product_id")): p for p in remote_positions if p.get("product_id") is not None}
+
+        for bot in live_bots:
+            sym = bot["symbol"]
+            px = prices.get(sym, float(bot.get("mark_price") or 0))
+            if bot.get("direction") == "hedged":
+                low = float(bot.get("lower_price") or 0)
+                high = float(bot.get("upper_price") or 0)
+                bmode = str(bot.get("bot_mode") or "mode_c").lower()
+                if px > 0 and (px <= low or px >= high) and bmode == "mode_a":
+                    reason = "mode_a_upper_boundary" if px >= high else "mode_a_lower_boundary"
+                    await stop_live_hedged_bot(bot, close_position=True, reason=reason)
+                    continue
+                if px > 0 and (px <= low or px >= high) and bmode == "mode_b":
+                    reason = "mode_b_upper_boundary" if px >= high else "mode_b_lower_boundary"
+                    await stop_live_hedged_bot(bot, close_position=True, reason=reason, keep_for_restart=True)
+                    await start_live_hedged_bot_orders(await db.bots.find_one({"id": bot["id"]}) or bot, px)
+                    continue
+
+                pid = int(bot.get("product_id") or -1)
+                cv = float(bot.get("contract_value", 1.0))
+                lpos = pos_by_pid.get(pid)
+                spos = short_positions_by_pid.get(pid)
+                l_size = int(float((lpos or {}).get("size") or 0))
+                l_entry = float((lpos or {}).get("entry_price") or 0.0)
+                l_liq = float((lpos or {}).get("liquidation_price") or 0.0) or None
+                s_size = abs(int(float((spos or {}).get("size") or 0)))
+                s_entry = float((spos or {}).get("entry_price") or 0.0)
+                s_liq = float((spos or {}).get("liquidation_price") or 0.0) or None
+                l_upnl = compute_unrealized_pnl(l_size, l_entry, px, cv) if l_size > 0 and px > 0 else 0.0
+                s_upnl = compute_unrealized_pnl(-s_size, s_entry, px, cv) if s_size > 0 and px > 0 else 0.0
+                net_pnl = compute_hedged_net_pnl(
+                    float(bot.get("long_realized_pnl", 0.0)),
+                    float(bot.get("short_realized_pnl", 0.0)),
+                    l_upnl,
+                    s_upnl,
+                    float(bot.get("trading_fees", 0.0)),
+                    float(bot.get("total_slippage_cost", 0.0)),
+                    float(bot.get("funding_fees", 0.0)),
+                )
+                await db.bots.update_one(
+                    {"id": bot["id"]},
+                    {
+                        "$set": {
+                            "long_size": l_size,
+                            "long_entry_price": l_entry,
+                            "long_liq_price": l_liq,
+                            "long_unrealized_pnl": round(l_upnl, 6),
+                            "short_size": s_size,
+                            "short_entry_price": s_entry,
+                            "short_liq_price": s_liq,
+                            "short_unrealized_pnl": round(s_upnl, 6),
+                            "position_size": l_size - s_size,
+                            "unrealized_pnl": round(l_upnl + s_upnl, 6),
+                            "total_pnl": round(net_pnl, 6),
+                            "net_pnl": round(net_pnl, 6),
+                            "mark_price": px,
+                            "updated_at": utcnow_iso(),
+                        }
+                    },
+                )
+                continue
+
+            if px > 0:
+                hit = check_stop_loss_take_profit(bot["direction"], px, bot.get("stop_loss"), bot.get("take_profit"))
+                if hit:
+                    await stop_live_bot(bot, close_position=True, reason=hit)
+                    continue
+
+            local_open = await db.grid_orders.find(
+                {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}}
+            ).to_list(length=2000)
+            for lo in local_open:
+                cid = lo["client_order_id"]
+                if cid in remote_by_cid:
+                    # Sync partial fill progress if any
+                    ro = remote_by_cid[cid]
+                    unfilled = int(float(ro.get("unfilled_size") or ro.get("size") or lo["size"]))
+                    filled = max(0, int(lo["size"]) - unfilled)
+                    if filled != int(lo.get("filled_size", 0)):
+                        await db.grid_orders.update_one(
+                            {"client_order_id": cid},
+                            {
+                                "$set": {
+                                    "filled_size": filled,
+                                    "status": "partial" if 0 < filled < int(lo["size"]) else "open",
+                                    "updated_at": utcnow_iso(),
+                                }
+                            },
+                        )
+                elif cid in fills_by_cid:
+                    # Order filled while WS was down or during restart — replay once
+                    matched_fills = fills_by_cid[cid]
+                    total_qty = sum(int(float(mf.get("size") or 0)) for mf in matched_fills) or int(lo["size"])
+                    avg_px = float(matched_fills[0].get("price") or lo["price"])
+                    total_fee = sum(float(mf.get("commission") or 0.0) for mf in matched_fills)
+                    await self._handle_live_fill({
+                        "client_order_id": cid,
+                        "price": avg_px,
+                        "size": total_qty,
+                        "side": lo["side"],
+                        "commission": total_fee,
+                    })
+                else:
+                    await db.grid_orders.update_one(
+                        {"client_order_id": cid},
+                        {"$set": {"status": "cancelled", "updated_at": utcnow_iso()}},
+                    )
+
+            rpos = pos_by_pid.get(int(bot.get("product_id") or -1))
+            if rpos:
+                psize = int(float(rpos.get("size") or 0))
+                ep = float(rpos.get("entry_price") or 0.0)
+                liq = float(rpos.get("liquidation_price") or 0.0) or None
+                cv = float(bot.get("contract_value", 1.0))
+                upnl = compute_unrealized_pnl(psize, ep, px, cv) if px > 0 else 0.0
+                rpnl = float(bot.get("realized_pnl", 0.0))
+                await db.bots.update_one(
+                    {"id": bot["id"]},
+                    {
+                        "$set": {
+                            "position_size": psize,
+                            "entry_price": ep,
+                            "liquidation_price": liq,
+                            "unrealized_pnl": round(upnl, 6),
+                            "total_pnl": round(rpnl + upnl, 6),
+                            "mark_price": px,
+                            "updated_at": utcnow_iso(),
+                        }
+                    },
+                )
+
+    async def _record_portfolio_snapshot(self) -> None:
+        db = get_db()
+        all_bots = await db.bots.find({}, {"grid_profit": 1, "total_pnl": 1, "status": 1}).to_list(length=1000)
+        if not all_bots:
+            return
+        grid_profit = sum(float(b.get("grid_profit", 0.0)) for b in all_bots)
+        total_pnl = sum(float(b.get("total_pnl", 0.0)) for b in all_bots)
+        running_count = sum(1 for b in all_bots if b.get("status") in ("running", "waiting_trigger"))
+        now_ts = int(time.time())
+        await db.pnl_snapshots.insert_one({
+            "timestamp": utcnow_iso(),
+            "time": now_ts,
+            "grid_profit": round(grid_profit, 6),
+            "total_pnl": round(total_pnl, 6),
+            "running_count": running_count,
+        })
+        pnl_log.debug("Snapshot grid=%.4f total=%.4f running=%d", grid_profit, total_pnl, running_count)
+
+    async def activate_waiting_funds_bots(self) -> int:
+        """Auto-start queued 'waiting_funds' bots as soon as FREE balance covers their minimum margin."""
+        db = get_db()
+        waiting = await db.bots.find({"status": "waiting_funds"}).sort("started_at", 1).to_list(length=200)
+        if not waiting:
+            return 0
+        activated = 0
+        for b in waiting:
+            free = await get_available_balance(b["mode"])
+            needed = float(b.get("min_required_margin") or b.get("actual_investment") or 0.0)
+            if free >= needed and needed > 0:
+                reserve = max(needed, float(b.get("actual_investment") or needed))
+                # Don't reserve more than free balance
+                reserve = min(reserve, free)
+                prices = await market_service.get_live_prices([b["symbol"]])
+                px = prices.get(b["symbol"], float(b.get("mark_price") or 0.0))
+                if px <= 0:
+                    continue
+                await db.bots.update_one(
+                    {"id": b["id"]},
+                    {
+                        "$set": {
+                            "reserved_margin": round(reserve, 6),
+                            "status": "running",
+                            "status_reason": f"Funds available (${free:.2f} >= ${needed:.2f}) — activated!",
+                            "updated_at": utcnow_iso(),
+                        }
+                    },
+                )
+                fresh = await db.bots.find_one({"id": b["id"]}) or b
+                if b["mode"] == "paper":
+                    if b.get("direction") == "hedged":
+                        await seed_hedged_orders(fresh, px)
+                    else:
+                        await seed_bot_orders(fresh, px)
+                else:
+                    await start_live_bot_orders(fresh, px)
+                await record_event(
+                    "info",
+                    "bot_activated",
+                    f"{b['symbol']} left waiting_funds and started (locked ${reserve:.2f})",
+                    bot_id=b["id"],
+                )
+                activated += 1
+        return activated
+
+    async def _main_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                db = get_db()
+                paused, _ = await is_trading_paused()
+                if not paused:
+                    await self.activate_waiting_funds_bots()
+
+                active_bots = await db.bots.find(
+                    {"status": {"$in": ["running", "waiting_trigger"]}}
+                ).to_list(length=500)
+
+                paper_bots = [b for b in active_bots if b.get("mode") == "paper"]
+                live_bots = [b for b in active_bots if b.get("mode") == "live"]
+
+                await self._ensure_ws(live_bots)
+
+                if active_bots and not paused:
+                    breached, dpnl, dmax = await check_daily_loss_limit()
+                    if breached:
+                        await db.settings.update_one(
+                            {"_id": "app_settings"},
+                            {
+                                "$set": {
+                                    "auto_paused": True,
+                                    "auto_pause_reason": f"Daily max loss breached ({dpnl:.2f} <= -{dmax:.2f} USDT)",
+                                    "updated_at": utcnow_iso(),
+                                }
+                            },
+                        )
+                        await record_event("critical", "daily_loss", f"Auto-paused: daily loss {dpnl:.2f} breached -{dmax:.2f}")
+                    else:
+                        symbols = list({b["symbol"] for b in active_bots})
+                        prices = await market_service.get_live_prices(symbols)
+                        for b in paper_bots:
+                            px = prices.get(b["symbol"], 0.0)
+                            if px <= 0:
+                                continue
+                            if b.get("direction") == "hedged":
+                                tick_info = live_price_hub.tickers.get(b["symbol"].upper()) or {}
+                                f_rate = float(tick_info.get("funding_rate") or 0.0)
+                                await tick_hedged_paper_bot(b, px, funding_rate=f_rate)
+                            else:
+                                await tick_paper_bot(b, px)
+
+                        now = time.monotonic()
+                        if live_bots and (now - self._last_reconcile) >= 15.0:
+                            self._last_reconcile = now
+                            await self.reconcile_live_bots(live_bots, prices)
+
+                now = time.monotonic()
+                if (now - self._last_snapshot) >= 30.0:
+                    self._last_snapshot = now
+                    await self._record_portfolio_snapshot()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                errors_log.error("BotWorker loop error: %s", exc)
+
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+
+
+async def _resolve_exchange_product(client: DeltaClient, symbol: str) -> dict[str, Any] | None:
+    """Resolve exact product_id, symbol, tick_size, and contract_value from the ACTIVE Delta endpoint.
+
+    Handles symbol differences between India Live (BTCUSD) and Delta Demo (BTCUSDT).
+    """
+    products = await client.get_products()
+    sym = symbol.upper()
+    candidates = [sym]
+    if sym.endswith("USD") and not sym.endswith("USDT"):
+        candidates.append(sym + "T")
+    elif sym.endswith("USDT"):
+        candidates.append(sym[:-1])
+
+    for cand in candidates:
+        for p in products:
+            if p.get("contract_type") in ("perpetual_futures", "futures", "spot") and str(p.get("symbol") or "").upper() == cand:
+                return p
+    return None
+
+
+async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[str, Any]:
+    """Place real signed orders DIRECTLY on the active Delta Exchange endpoint.
+
+    Returns placement summary: {placed, failed, errors, resolved_symbol, product_id}.
+    """
+    db = get_db()
+    client = await DeltaClient.from_settings(require_keys=True)
+
+    # Always resolve the true product_id on the active execution endpoint (Demo vs Testnet vs Live)
+    exchange_prod = await _resolve_exchange_product(client, bot["symbol"])
+    if not exchange_prod:
+        msg = f"Symbol '{bot['symbol']}' is not available on {client.base_url}. On Delta Demo use BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, BNBUSDT, PAXGUSDT, or GOOGLXUSDT."
+        errors_log.error("[LIVE] %s", msg)
+        raise DeltaApiError(400, msg)
+
+    product_id = int(exchange_prod["id"])
+    resolved_symbol = str(exchange_prod["symbol"])
+    tick_size = float(exchange_prod.get("tick_size") or bot["tick_size"] or 0.01)
+    leverage = int(bot["leverage"])
+
+    # Update bot document if exchange symbol / product_id / tick_size differed
+    await db.bots.update_one(
+        {"id": bot["id"]},
+        {
+            "$set": {
+                "product_id": product_id,
+                "exchange_symbol": resolved_symbol,
+                "tick_size": tick_size,
+                "updated_at": utcnow_iso(),
+            }
+        },
+    )
+
+    try:
+        await client.set_leverage(product_id, leverage)
+    except DeltaApiError as exc:
+        errors_log.warning("set_leverage(%s, %d) note: %s", resolved_symbol, leverage, exc.message)
+
+    planned, init_signed_qty = plan_initial_orders(
+        levels=bot["levels"],
+        mark_price=mark_price,
+        direction=bot["direction"],
+        contracts_per_grid=int(bot["contracts_per_grid"]),
+        open_initial_position=bool(bot.get("open_initial_position", False)),
+    )
+
+    placed = 0
+    failed = 0
+    errs: list[str] = []
+
+    if init_signed_qty != 0:
+        init_side = "buy" if init_signed_qty > 0 else "sell"
+        cid = make_client_order_id(bot["id"], 999, init_side)
+        slip_pct = float(bot.get("slippage_pct", 0.0))
+        try:
+            if slip_pct > 0 and mark_price > 0:
+                cap_px = apply_slippage_price(mark_price, init_side, slip_pct, tick_size)
+                await client.place_order(
+                    product_id=product_id,
+                    size=abs(init_signed_qty),
+                    side=init_side,
+                    order_type="limit_order",
+                    limit_price=format_price_str(cap_px, tick_size),
+                    post_only=False,
+                    reduce_only=False,
+                    client_order_id=cid,
+                    time_in_force="ioc",
+                )
+            else:
+                await client.place_order(
+                    product_id=product_id,
+                    size=abs(init_signed_qty),
+                    side=init_side,
+                    order_type="market_order",
+                    post_only=False,
+                    reduce_only=False,
+                    client_order_id=cid,
+                )
+            placed += 1
+            orders_log.info("[LIVE] INIT %s %s %d cid=%s", resolved_symbol, init_side, abs(init_signed_qty), cid)
+        except DeltaApiError as exc:
+            failed += 1
+            errs.append(f"Initial position: {exc.message}")
+            errors_log.warning("[LIVE] Init order rejected on %s: %s", resolved_symbol, exc.message)
+
+    now_iso = utcnow_iso()
+    for p in planned:
+        cid = make_client_order_id(bot["id"], p.level_index, p.side)
+        try:
+            res = await client.place_order(
+                product_id=product_id,
+                size=p.size,
+                side=p.side,
+                order_type="limit_order",
+                limit_price=format_price_str(p.price, tick_size),
+                post_only=True,
+                reduce_only=p.reduce_only,
+                client_order_id=cid,
+            )
+            await db.grid_orders.insert_one({
+                "client_order_id": cid,
+                "exchange_order_id": str(res.get("id") or ""),
+                "bot_id": bot["id"],
+                "symbol": resolved_symbol,
+                "level_index": p.level_index,
+                "price": p.price,
+                "side": p.side,
+                "size": p.size,
+                "filled_size": 0,
+                "reduce_only": p.reduce_only,
+                "post_only": True,
+                "status": "open",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
+            placed += 1
+            orders_log.info("[LIVE] OPEN %s L%d %s %d @ %s cid=%s exid=%s", resolved_symbol, p.level_index, p.side, p.size, p.price, cid, res.get("id"))
+        except DeltaApiError as exc:
+            failed += 1
+            if len(errs) < 3:
+                errs.append(f"L{p.level_index} ({p.side} @ {p.price}): {exc.message}")
+            errors_log.warning("[LIVE] Order rejected %s L%d: %s", resolved_symbol, p.level_index, exc.message)
+
+    return {
+        "placed": placed,
+        "failed": failed,
+        "errors": errs,
+        "resolved_symbol": resolved_symbol,
+        "product_id": product_id,
+        "endpoint": client.base_url,
+    }
+
+
+async def stop_live_bot(bot: dict[str, Any], close_position: bool, reason: str = "manual_stop") -> None:
+    db = get_db()
+    now_iso = utcnow_iso()
+    try:
+        client = await DeltaClient.from_settings(require_keys=True)
+        open_orders = await db.grid_orders.find(
+            {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}}
+        ).to_list(length=2000)
+        for o in open_orders:
+            exid = o.get("exchange_order_id")
+            if exid:
+                try:
+                    await client.cancel_order(exid, int(bot["product_id"]))
+                except DeltaApiError as exc:
+                    errors_log.warning("Cancel order %s failed: %s", exid, exc.message)
+
+        if close_position:
+            # ALWAYS verify actual exchange position quantity before closing!
+            actual_size = 0
+            try:
+                remote_positions = await client.get_positions()
+                for rp in remote_positions:
+                    if int(rp.get("product_id") or -1) == int(bot["product_id"]):
+                        actual_size = int(float(rp.get("size") or 0))
+                        break
+            except DeltaApiError as exc:
+                errors_log.error("Could not verify exchange position before close for %s: %s", bot["symbol"], exc.message)
+                actual_size = 0
+
+            if actual_size != 0:
+                psize = actual_size
+                side = "sell" if psize > 0 else "buy"
+                cid = make_client_order_id(bot["id"], 998, side)
+                slip_pct = float(bot.get("slippage_pct", 0.0))
+                ref_px = float(bot.get("mark_price") or bot.get("entry_price") or 0.0)
+                if slip_pct > 0 and ref_px > 0:
+                    cap_px = apply_slippage_price(ref_px, side, slip_pct, float(bot["tick_size"]))
+                    await client.place_order(
+                        product_id=int(bot["product_id"]),
+                        size=abs(psize),
+                        side=side,
+                        order_type="limit_order",
+                        limit_price=format_price_str(cap_px, float(bot["tick_size"])),
+                        post_only=False,
+                        reduce_only=True,
+                        client_order_id=cid,
+                        time_in_force="ioc",
+                    )
+                else:
+                    await client.place_order(
+                        product_id=int(bot["product_id"]),
+                        size=abs(psize),
+                        side=side,
+                        order_type="market_order",
+                        post_only=False,
+                        reduce_only=True,
+                        client_order_id=cid,
+                    )
+    except DeltaApiError as exc:
+        errors_log.error("Error stopping live bot %s: %s", bot["id"], exc.message)
+
+    await db.grid_orders.update_many(
+        {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
+        {"$set": {"status": "cancelled", "updated_at": now_iso}},
+    )
+    await db.bots.update_one(
+        {"id": bot["id"]},
+        {
+            "$set": {
+                "status": "stopped",
+                "status_reason": reason,
+                "stopped_at": now_iso,
+                "updated_at": now_iso,
+            }
+        },
+    )
+    await record_event("info", "bot_stopped", f"Live bot {bot['symbol']} stopped ({reason})", bot_id=bot["id"])
+
+
+async def start_live_hedged_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[str, Any]:
+    """Place REAL dual-side Hedged (L+S) orders across TWO Delta sub-accounts.
+
+    - Long (BUY) leg -> primary API key (role='primary')
+    - Short (SELL) leg -> Short Sub-Account API key (role='hedge_short')
+    Because Delta Exchange isolates positions per sub-account, Long & Short NEVER net out.
+    """
+    db = get_db()
+    long_client = await DeltaClient.from_settings(require_keys=True, role="primary")
+    short_client = await DeltaClient.from_settings(require_keys=True, role="hedge_short")
+
+    exchange_prod = await _resolve_exchange_product(long_client, bot["symbol"])
+    if not exchange_prod:
+        msg = f"Symbol '{bot['symbol']}' is not available on {long_client.base_url}."
+        raise DeltaApiError(400, msg)
+
+    product_id = int(exchange_prod["id"])
+    resolved_symbol = str(exchange_prod["symbol"])
+    tick_size = float(exchange_prod.get("tick_size") or bot["tick_size"] or 0.01)
+    leverage = int(bot["leverage"])
+    cpg = int(bot["contracts_per_grid"])
+
+    await db.bots.update_one(
+        {"id": bot["id"]},
+        {
+            "$set": {
+                "product_id": product_id,
+                "exchange_symbol": resolved_symbol,
+                "tick_size": tick_size,
+                "status": "running",
+                "updated_at": utcnow_iso(),
+            }
+        },
+    )
+
+    for role_name, cli in (("primary/L", long_client), ("short/S", short_client)):
+        try:
+            await cli.set_leverage(product_id, leverage)
+        except DeltaApiError as exc:
+            errors_log.warning("set_leverage(%s, %s, %d) note: %s", role_name, resolved_symbol, leverage, exc.message)
+
+    long_placed = 0
+    short_placed = 0
+    failed = 0
+    errs: list[str] = []
+    now_iso = utcnow_iso()
+
+    for idx, lvl in enumerate(bot["levels"]):
+        price_str = format_price_str(lvl, tick_size)
+
+        # Long BUY leg on primary account
+        cid_l = make_hedge_client_order_id(bot["id"], "L", idx, "buy")
+        try:
+            res_l = await long_client.place_order(
+                product_id=product_id,
+                size=cpg,
+                side="buy",
+                order_type="limit_order",
+                limit_price=price_str,
+                post_only=True,
+                reduce_only=False,
+                client_order_id=cid_l,
+            )
+            await db.grid_orders.insert_one({
+                "client_order_id": cid_l,
+                "exchange_order_id": str(res_l.get("id") or ""),
+                "bot_id": bot["id"],
+                "symbol": resolved_symbol,
+                "leg": "L",
+                "account_role": "primary",
+                "level_index": idx,
+                "price": lvl,
+                "side": "buy",
+                "size": cpg,
+                "filled_size": 0,
+                "reduce_only": False,
+                "post_only": True,
+                "status": "open",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
+            long_placed += 1
+            orders_log.info("[LIVE HEDGE L] %s L%d BUY %d @ %s cid=%s", resolved_symbol, idx, cpg, price_str, cid_l)
+        except DeltaApiError as exc:
+            failed += 1
+            if len(errs) < 4:
+                errs.append(f"L{idx} BUY (primary): {exc.message}")
+            errors_log.warning("[LIVE HEDGE L] Rejected %s L%d: %s", resolved_symbol, idx, exc.message)
+
+        # Short SELL leg on Short sub-account
+        cid_s = make_hedge_client_order_id(bot["id"], "S", idx, "sell")
+        try:
+            res_s = await short_client.place_order(
+                product_id=product_id,
+                size=cpg,
+                side="sell",
+                order_type="limit_order",
+                limit_price=price_str,
+                post_only=True,
+                reduce_only=False,
+                client_order_id=cid_s,
+            )
+            await db.grid_orders.insert_one({
+                "client_order_id": cid_s,
+                "exchange_order_id": str(res_s.get("id") or ""),
+                "bot_id": bot["id"],
+                "symbol": resolved_symbol,
+                "leg": "S",
+                "account_role": "hedge_short",
+                "level_index": idx,
+                "price": lvl,
+                "side": "sell",
+                "size": cpg,
+                "filled_size": 0,
+                "reduce_only": False,
+                "post_only": True,
+                "status": "open",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
+            short_placed += 1
+            orders_log.info("[LIVE HEDGE S] %s L%d SELL %d @ %s cid=%s", resolved_symbol, idx, cpg, price_str, cid_s)
+        except DeltaApiError as exc:
+            failed += 1
+            if len(errs) < 4:
+                errs.append(f"L{idx} SELL (short sub-account): {exc.message}")
+            errors_log.warning("[LIVE HEDGE S] Rejected %s L%d: %s", resolved_symbol, idx, exc.message)
+
+    return {
+        "placed": long_placed + short_placed,
+        "long_placed": long_placed,
+        "short_placed": short_placed,
+        "failed": failed,
+        "errors": errs,
+        "resolved_symbol": resolved_symbol,
+        "product_id": product_id,
+        "endpoint": long_client.base_url,
+    }
+
+
+async def stop_live_hedged_bot(
+    bot: dict[str, Any],
+    close_position: bool,
+    reason: str = "manual_stop",
+    keep_for_restart: bool = False,
+) -> None:
+    """Cancel all Long+Short orders across both sub-accounts and close verified positions."""
+    db = get_db()
+    now_iso = utcnow_iso()
+    pid = int(bot["product_id"])
+    tick = float(bot.get("tick_size", 0.01))
+    slip_pct = float(bot.get("slippage_pct", 0.05))
+    ref_px = float(bot.get("mark_price") or 0.0)
+
+    open_orders = await db.grid_orders.find(
+        {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}}
+    ).to_list(length=4000)
+
+    for role_name, leg_code, close_side in (("primary", "L", "sell"), ("hedge_short", "S", "buy")):
+        try:
+            cli = await DeltaClient.from_settings(require_keys=True, role=role_name)
+            for o in open_orders:
+                if str(o.get("leg") or "L").upper() == leg_code and o.get("exchange_order_id"):
+                    try:
+                        await cli.cancel_order(o["exchange_order_id"], pid)
+                    except DeltaApiError as exc:
+                        errors_log.warning("Cancel %s order %s failed: %s", leg_code, o["exchange_order_id"], exc.message)
+
+            if close_position:
+                actual_size = 0
+                for rp in await cli.get_positions():
+                    if int(rp.get("product_id") or -1) == pid:
+                        actual_size = int(float(rp.get("size") or 0))
+                        break
+                if actual_size != 0:
+                    side_to_close = "sell" if actual_size > 0 else "buy"
+                    cid = make_hedge_client_order_id(bot["id"], leg_code, 998, side_to_close)
+                    if slip_pct > 0 and ref_px > 0:
+                        cap_px = apply_slippage_price(ref_px, side_to_close, slip_pct, tick)
+                        await cli.place_order(
+                            product_id=pid,
+                            size=abs(actual_size),
+                            side=side_to_close,
+                            order_type="limit_order",
+                            limit_price=format_price_str(cap_px, tick),
+                            post_only=False,
+                            reduce_only=True,
+                            client_order_id=cid,
+                            time_in_force="ioc",
+                        )
+                    else:
+                        await cli.place_order(
+                            product_id=pid,
+                            size=abs(actual_size),
+                            side=side_to_close,
+                            order_type="market_order",
+                            post_only=False,
+                            reduce_only=True,
+                            client_order_id=cid,
+                        )
+        except DeltaApiError as exc:
+            errors_log.error("Error stopping live hedged %s leg on %s: %s", leg_code, bot["symbol"], exc.message)
+
+    await db.grid_orders.update_many(
+        {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
+        {"$set": {"status": "cancelled", "updated_at": now_iso}},
+    )
+
+    report = _build_final_report(bot, ref_px, reason)
+    if keep_for_restart:
+        await db.bots.update_one(
+            {"id": bot["id"]},
+            {"$inc": {"restart_count": 1}, "$push": {"cycle_reports": report}, "$set": {"updated_at": now_iso}},
+        )
+    else:
+        await db.bots.update_one(
+            {"id": bot["id"]},
+            {
+                "$set": {
+                    "status": "stopped",
+                    "status_reason": reason,
+                    "stopped_at": now_iso,
+                    "final_report": report,
+                    "reserved_margin": 0.0,
+                    "updated_at": now_iso,
+                }
+            },
+        )
+        await record_event("info", "hedged_live_stopped", f"Live Hedged bot {bot['symbol']} stopped ({reason})", bot_id=bot["id"])
+
+
+bot_worker = BotWorker()

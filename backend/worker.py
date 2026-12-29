@@ -22,6 +22,13 @@ from backend.grid_math import (
     make_client_order_id,
 )
 from backend.logging_setup import conn_log, errors_log, fills_log, orders_log, pnl_log
+from backend.dca_engine import (
+    build_dca_ladder,
+    make_dca_client_order_id,
+    start_dca_paper_cycle,
+    stop_dca_paper_bot,
+    tick_dca_paper_bot,
+)
 from backend.dual_grid_engine import (
     compute_hedged_net_pnl,
     make_hedge_client_order_id,
@@ -511,12 +518,17 @@ class BotWorker:
                 )
                 fresh = await db.bots.find_one({"id": b["id"]}) or b
                 if b["mode"] == "paper":
-                    if b.get("direction") == "hedged":
+                    if b.get("bot_type") == "futures_dca":
+                        await start_dca_paper_cycle(fresh, px)
+                    elif b.get("direction") == "hedged":
                         await seed_hedged_orders(fresh, px)
                     else:
                         await seed_bot_orders(fresh, px)
                 else:
-                    await start_live_bot_orders(fresh, px)
+                    if b.get("bot_type") == "futures_dca":
+                        await start_live_dca_bot_orders(fresh, px)
+                    else:
+                        await start_live_bot_orders(fresh, px)
                 await record_event(
                     "info",
                     "bot_activated",
@@ -564,7 +576,9 @@ class BotWorker:
                             px = prices.get(b["symbol"], 0.0)
                             if px <= 0:
                                 continue
-                            if b.get("direction") == "hedged":
+                            if b.get("bot_type") == "futures_dca":
+                                await tick_dca_paper_bot(b, px)
+                            elif b.get("direction") == "hedged":
                                 tick_info = live_price_hub.tickers.get(b["symbol"].upper()) or {}
                                 f_rate = float(tick_info.get("funding_rate") or 0.0)
                                 await tick_hedged_paper_bot(b, px, funding_rate=f_rate)
@@ -734,6 +748,176 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
             if len(errs) < 3:
                 errs.append(f"L{p.level_index} ({p.side} @ {p.price}): {exc.message}")
             errors_log.warning("[LIVE] Order rejected %s L%d: %s", resolved_symbol, p.level_index, exc.message)
+
+    return {
+        "placed": placed,
+        "failed": failed,
+        "errors": errs,
+        "resolved_symbol": resolved_symbol,
+        "product_id": product_id,
+        "endpoint": client.base_url,
+    }
+
+
+async def start_live_dca_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[str, Any]:
+    """Place real Futures DCA orders directly on Delta Exchange.
+
+    1. Base order (slippage-protected IOC limit or market)
+    2. Scaled post-only Safety Orders
+    3. Single reduce-only Take-Profit exit bounce order
+    """
+    db = get_db()
+    client = await DeltaClient.from_settings(require_keys=True, role="primary")
+    exchange_prod = await _resolve_exchange_product(client, bot["symbol"])
+    if not exchange_prod:
+        raise DeltaApiError(400, f"Symbol '{bot['symbol']}' is not available on {client.base_url}.")
+
+    product_id = int(exchange_prod["id"])
+    resolved_symbol = str(exchange_prod["symbol"])
+    tick_size = float(exchange_prod.get("tick_size") or bot["tick_size"] or 0.01)
+    cv = float(exchange_prod.get("contract_value") or bot.get("contract_value") or 1.0)
+    leverage = int(bot["leverage"])
+    d = bot["direction"].lower()
+    entry_side = "buy" if d == "long" else "sell"
+    exit_side = "sell" if d == "long" else "buy"
+    slip_pct = float(bot.get("slippage_pct", 0.05))
+
+    await db.bots.update_one(
+        {"id": bot["id"]},
+        {"$set": {"product_id": product_id, "exchange_symbol": resolved_symbol, "tick_size": tick_size, "updated_at": utcnow_iso()}},
+    )
+    try:
+        await client.set_leverage(product_id, leverage)
+    except DeltaApiError:
+        pass
+
+    ladder = build_dca_ladder(
+        entry_price=mark_price,
+        direction=d,
+        base_order_size=int(bot.get("base_order_size", 1)),
+        safety_order_size=int(bot.get("safety_order_size", 1)),
+        max_safety_orders=int(bot.get("max_safety_orders", 5)),
+        price_deviation_pct=float(bot.get("price_deviation_pct", 1.5)),
+        step_scale=float(bot.get("step_scale", 1.2)),
+        volume_scale=float(bot.get("volume_scale", 1.5)),
+        take_profit_pct=float(bot.get("take_profit_pct", 1.2)),
+        contract_value=cv,
+        leverage=leverage,
+        tick_size=tick_size,
+    )
+
+    placed = 0
+    failed = 0
+    errs: list[str] = []
+    now_iso = utcnow_iso()
+
+    # 1. Base order
+    base_qty = int(ladder["base_order_size"])
+    base_cid = make_dca_client_order_id(bot["id"], "B0", entry_side)
+    try:
+        if slip_pct > 0 and mark_price > 0:
+            cap_px = apply_slippage_price(mark_price, entry_side, slip_pct, tick_size)
+            await client.place_order(
+                product_id=product_id,
+                size=base_qty,
+                side=entry_side,
+                order_type="limit_order",
+                limit_price=format_price_str(cap_px, tick_size),
+                post_only=False,
+                reduce_only=False,
+                client_order_id=base_cid,
+                time_in_force="ioc",
+            )
+        else:
+            await client.place_order(
+                product_id=product_id,
+                size=base_qty,
+                side=entry_side,
+                order_type="market_order",
+                post_only=False,
+                reduce_only=False,
+                client_order_id=base_cid,
+            )
+        placed += 1
+        orders_log.info("[LIVE DCA] BASE %s %s %d cid=%s", resolved_symbol, entry_side, base_qty, base_cid)
+    except DeltaApiError as exc:
+        failed += 1
+        errs.append(f"Base order: {exc.message}")
+
+    # 2. Scaled Safety Orders
+    for so in ladder["safety_orders"]:
+        so_cid = make_dca_client_order_id(bot["id"], f"S{so['so_level']}", entry_side)
+        px_str = format_price_str(float(so["trigger_price"]), tick_size)
+        try:
+            res = await client.place_order(
+                product_id=product_id,
+                size=int(so["size"]),
+                side=entry_side,
+                order_type="limit_order",
+                limit_price=px_str,
+                post_only=True,
+                reduce_only=False,
+                client_order_id=so_cid,
+            )
+            await db.grid_orders.insert_one({
+                "client_order_id": so_cid,
+                "exchange_order_id": str(res.get("id") or ""),
+                "bot_id": bot["id"],
+                "symbol": resolved_symbol,
+                "level_index": int(so["so_level"]),
+                "price": float(so["trigger_price"]),
+                "side": entry_side,
+                "size": int(so["size"]),
+                "filled_size": 0,
+                "reduce_only": False,
+                "post_only": True,
+                "order_role": "safety_order",
+                "status": "open",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            })
+            placed += 1
+        except DeltaApiError as exc:
+            failed += 1
+            if len(errs) < 4:
+                errs.append(f"SO#{so['so_level']} @ {px_str}: {exc.message}")
+
+    # 3. Single Reduce-Only TP Order
+    tp_px = float(ladder["base_tp_price"])
+    tp_cid = make_dca_client_order_id(bot["id"], "TP", exit_side)
+    try:
+        res_tp = await client.place_order(
+            product_id=product_id,
+            size=base_qty,
+            side=exit_side,
+            order_type="limit_order",
+            limit_price=format_price_str(tp_px, tick_size),
+            post_only=True,
+            reduce_only=True,
+            client_order_id=tp_cid,
+        )
+        await db.grid_orders.insert_one({
+            "client_order_id": tp_cid,
+            "exchange_order_id": str(res_tp.get("id") or ""),
+            "bot_id": bot["id"],
+            "symbol": resolved_symbol,
+            "level_index": 999,
+            "price": tp_px,
+            "side": exit_side,
+            "size": base_qty,
+            "filled_size": 0,
+            "reduce_only": True,
+            "post_only": True,
+            "order_role": "take_profit",
+            "status": "open",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        })
+        placed += 1
+    except DeltaApiError as exc:
+        failed += 1
+        if len(errs) < 4:
+            errs.append(f"TP @ {tp_px}: {exc.message}")
 
     return {
         "placed": placed,

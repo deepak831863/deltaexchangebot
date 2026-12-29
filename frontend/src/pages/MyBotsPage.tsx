@@ -2,7 +2,14 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Layers, OctagonX, PlusCircle, Eye, Square, Activity, RefreshCw, BookmarkPlus, Wallet } from 'lucide-react'
 import { apiRequest, fmtDuration, fmtPrice, fmtUsd } from '../api/client'
-import type { BotSummary, PortfolioSnapshot, WalletBreakdown } from '../types'
+import type { BotSummary, CrossMarginPool, PortfolioSnapshot, WalletBreakdown } from '../types'
+
+const BOT_TYPE_BADGE: Record<string, { label: string; cls: string }> = {
+  futures_grid: { label: 'Futures Grid Bot', cls: 'bg-accent/15 text-accent border border-accent/25' },
+  cross_margin_grid: { label: 'Cross Margin Grid', cls: 'bg-[#1D2430] text-[#7FB3F5] border border-[#7FB3F5]/30' },
+  futures_dca: { label: 'Futures DCA Bot', cls: 'bg-profit/15 text-profit border border-profit/25' },
+  futures_moon: { label: 'Futures Moon', cls: 'bg-[#241E30] text-[#B695F8] border border-[#B695F8]/30' },
+}
 import { PortfolioChart } from '../components/PortfolioChart'
 import { StrategyManagerModal } from '../components/StrategyManagerModal'
 import { BulkRwaModal } from './BulkRwaModal'
@@ -17,6 +24,7 @@ export function MyBotsPage() {
   const [bots, setBots] = useState<BotSummary[]>([])
   const [portfolio, setPortfolio] = useState<PortfolioSnapshot[]>([])
   const [wallet, setWallet] = useState<WalletBreakdown | null>(null)
+  const [crossPool, setCrossPool] = useState<CrossMarginPool | null>(null)
   const [wsStatus, setWsStatus] = useState<string>('Live stream idle (no live bots)')
   const [rwaCount, setRwaCount] = useState<number>(0)
   const [loading, setLoading] = useState(true)
@@ -38,15 +46,17 @@ export function MyBotsPage() {
 
   const loadData = useCallback(async () => {
     try {
-      const [botsRes, portRes, walRes] = await Promise.all([
+      const [botsRes, portRes, walRes, poolRes] = await Promise.all([
         apiRequest<{ bots: BotSummary[]; ws_status?: string }>('/api/bots'),
         apiRequest<{ snapshots: PortfolioSnapshot[] }>(`/api/portfolio/pnl?range=${range}`),
         apiRequest<WalletBreakdown>('/api/bots/balance').catch(() => null),
+        apiRequest<CrossMarginPool>('/api/bots/cross-margin-pool').catch(() => null),
       ])
       setBots(botsRes.bots || [])
       setWsStatus(botsRes.ws_status || 'Live stream idle (no live bots)')
       setPortfolio(portRes.snapshots || [])
       if (walRes) setWallet(walRes)
+      if (poolRes) setCrossPool(poolRes)
     } catch {
       // keep existing state cleanly if endpoints not mounted yet
     } finally {
@@ -260,6 +270,24 @@ export function MyBotsPage() {
         </div>
       </div>
 
+      {/* Cross Margin Shared Pool Card */}
+      {crossPool && crossPool.active_count > 0 && (
+        <div className="bg-card border border-[#7FB3F5]/30 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-sm font-bold text-[#7FB3F5]">Cross Margin Shared Pool ({crossPool.active_count} active grids)</h2>
+            <p className="text-xs text-txt-muted mt-0.5">
+              {crossPool.long_count} Long · {crossPool.short_count} Short · {crossPool.neutral_count} Neutral — unrealized gains buffer opposing losses in one shared pool.
+            </p>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs font-num">
+            <div><span className="font-sans text-txt-muted block">Pool Margin</span><strong>{fmtUsd(crossPool.pool_total)}</strong></div>
+            <div><span className="font-sans text-txt-muted block">Long uPnL</span><strong className={crossPool.long_upnl >= 0 ? 'text-profit' : 'text-loss'}>{fmtUsd(crossPool.long_upnl, true)}</strong></div>
+            <div><span className="font-sans text-txt-muted block">Short uPnL</span><strong className={crossPool.short_upnl >= 0 ? 'text-profit' : 'text-loss'}>{fmtUsd(crossPool.short_upnl, true)}</strong></div>
+            <div><span className="font-sans text-txt-muted block">Effective Equity</span><strong className="text-txt-primary">{fmtUsd(crossPool.effective_equity)} ({crossPool.buffer_pct.toFixed(1)}%)</strong></div>
+          </div>
+        </div>
+      )}
+
       {/* Portfolio Profit Chart Card */}
       <div className="bg-card border border-border rounded-2xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -381,6 +409,14 @@ export function MyBotsPage() {
                   <div className="space-y-2 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-num text-base font-bold text-txt-primary">{b.symbol}</span>
+                      {(() => {
+                        const meta = BOT_TYPE_BADGE[b.bot_type || 'futures_grid'] || BOT_TYPE_BADGE.futures_grid
+                        return (
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${meta.cls}`}>
+                            {meta.label}
+                          </span>
+                        )
+                      })()}
                       <span
                         className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded ${
                           b.direction === 'long'

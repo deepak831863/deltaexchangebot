@@ -4,7 +4,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from backend.bot_catalog import BOT_TYPES, VALID_BOT_TYPES
 from backend.db import get_db, utcnow_iso
+from backend.dca_engine import build_dca_ladder, start_dca_paper_cycle, stop_dca_paper_bot
 from backend.delta_client import DeltaApiError
 from backend.dual_grid_engine import seed_hedged_orders, stop_hedged_paper_bot
 from backend.grid_math import (
@@ -19,7 +21,14 @@ from backend.market_service import market_service
 from backend.paper_engine import seed_bot_orders, stop_paper_bot
 from backend.safety import get_available_balance, get_wallet_breakdown, is_trading_paused, record_event
 from backend.security import get_current_user
-from backend.worker import bot_worker, start_live_bot_orders, start_live_hedged_bot_orders, stop_live_bot, stop_live_hedged_bot
+from backend.worker import (
+    bot_worker,
+    start_live_bot_orders,
+    start_live_dca_bot_orders,
+    start_live_hedged_bot_orders,
+    stop_live_bot,
+    stop_live_hedged_bot,
+)
 
 router = APIRouter(prefix="/api", tags=["bots"], dependencies=[Depends(get_current_user)])
 
@@ -32,10 +41,11 @@ def _strip_id(doc: dict[str, Any]) -> dict[str, Any]:
 
 class CreateBotBody(BaseModel):
     symbol: str
+    bot_type: str = Field("futures_grid", pattern="^(futures_grid|cross_margin_grid|futures_dca|futures_moon)$")
     direction: str = Field("long", pattern="^(long|short|neutral|hedged)$")
-    lower_price: float = Field(..., gt=0)
-    upper_price: float = Field(..., gt=0)
-    grid_count: int = Field(..., ge=2, le=1000)
+    lower_price: float = Field(0.0, ge=0)
+    upper_price: float = Field(0.0, ge=0)
+    grid_count: int = Field(12, ge=2, le=1000)
     contracts_per_grid: int = Field(1, ge=1)
     investment: float = Field(..., gt=0)
     leverage: int = Field(2, ge=1)
@@ -51,6 +61,29 @@ class CreateBotBody(BaseModel):
     max_loss_usd: float | None = Field(None, gt=0)
     slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
     queue_if_insufficient_funds: bool = False
+    # Futures DCA specific fields
+    base_order_size: int = Field(1, ge=1)
+    safety_order_size: int = Field(1, ge=1)
+    max_safety_orders: int = Field(5, ge=1, le=20)
+    price_deviation_pct: float = Field(1.5, ge=0.1, le=25.0)
+    step_scale: float = Field(1.2, ge=1.0, le=5.0)
+    volume_scale: float = Field(1.5, ge=1.0, le=5.0)
+    take_profit_pct: float = Field(1.2, ge=0.1, le=50.0)
+    stop_loss_pct: float | None = Field(None, ge=0.5, le=95.0)
+    repeat_cycles: bool = True
+
+
+class DcaPreviewBody(BaseModel):
+    symbol: str
+    direction: str = Field("long", pattern="^(long|short)$")
+    leverage: int = Field(3, ge=1)
+    base_order_size: int = Field(1, ge=1)
+    safety_order_size: int = Field(1, ge=1)
+    max_safety_orders: int = Field(5, ge=1, le=20)
+    price_deviation_pct: float = Field(1.5, ge=0.1, le=25.0)
+    step_scale: float = Field(1.2, ge=1.0, le=5.0)
+    volume_scale: float = Field(1.5, ge=1.0, le=5.0)
+    take_profit_pct: float = Field(1.2, ge=0.1, le=50.0)
 
 
 class AddWalletFundsBody(BaseModel):
@@ -92,6 +125,67 @@ class SavePresetBody(BaseModel):
     trigger_price: float | None = Field(None, gt=0)
     stop_loss: float | None = Field(None, gt=0)
     take_profit: float | None = Field(None, gt=0)
+
+
+@router.get("/bot-types")
+async def get_bot_types():
+    return {"bot_types": BOT_TYPES}
+
+
+@router.get("/bots/cross-margin-pool")
+async def get_cross_margin_pool():
+    """Live shared margin pool summary across all active Cross Margin Futures Grids."""
+    db = get_db()
+    bots = await db.bots.find(
+        {"bot_type": "cross_margin_grid", "status": {"$in": ["running", "waiting_trigger", "paused"]}},
+        {"_id": 0, "id": 1, "symbol": 1, "direction": 1, "actual_investment": 1, "reserved_margin": 1, "unrealized_pnl": 1, "realized_pnl": 1, "position_size": 1},
+    ).to_list(length=500)
+    pool_total = sum(float(b.get("reserved_margin") or b.get("actual_investment") or 0.0) for b in bots)
+    long_upnl = sum(float(b.get("unrealized_pnl", 0.0)) for b in bots if b.get("direction") == "long")
+    short_upnl = sum(float(b.get("unrealized_pnl", 0.0)) for b in bots if b.get("direction") == "short")
+    combined_upnl = sum(float(b.get("unrealized_pnl", 0.0)) for b in bots)
+    effective_equity = pool_total + combined_upnl
+    buffer_pct = (effective_equity / pool_total * 100.0) if pool_total > 0 else 100.0
+    return {
+        "active_count": len(bots),
+        "long_count": sum(1 for b in bots if b.get("direction") == "long"),
+        "short_count": sum(1 for b in bots if b.get("direction") == "short"),
+        "neutral_count": sum(1 for b in bots if b.get("direction") == "neutral"),
+        "pool_total": round(pool_total, 4),
+        "long_upnl": round(long_upnl, 4),
+        "short_upnl": round(short_upnl, 4),
+        "combined_upnl": round(combined_upnl, 4),
+        "effective_equity": round(effective_equity, 4),
+        "buffer_pct": round(buffer_pct, 2),
+        "bots": bots,
+    }
+
+
+@router.post("/bots/dca/preview")
+async def preview_dca(body: DcaPreviewBody):
+    market = await market_service.get_market(body.symbol)
+    if not market:
+        raise HTTPException(status_code=404, detail=f"Market '{body.symbol}' not found")
+    mp = float(market["mark_price"] or 0.0)
+    if mp <= 0:
+        raise HTTPException(status_code=400, detail=f"No live price available for {body.symbol}")
+    ladder = build_dca_ladder(
+        entry_price=mp,
+        direction=body.direction,
+        base_order_size=body.base_order_size,
+        safety_order_size=body.safety_order_size,
+        max_safety_orders=body.max_safety_orders,
+        price_deviation_pct=body.price_deviation_pct,
+        step_scale=body.step_scale,
+        volume_scale=body.volume_scale,
+        take_profit_pct=body.take_profit_pct,
+        contract_value=float(market["contract_value"]),
+        leverage=min(body.leverage, int(market["max_leverage"])),
+        tick_size=float(market["tick_size"]),
+    )
+    ladder["symbol"] = market["symbol"]
+    ladder["mark_price"] = mp
+    return ladder
 
 
 @router.get("/presets")
@@ -229,22 +323,169 @@ async def create_bot(body: CreateBotBody):
     if not market:
         raise HTTPException(status_code=404, detail=f"Market '{body.symbol}' not found")
 
+    mark_price = float(market["mark_price"] or 0.0)
+    tick = float(market["tick_size"])
+    cv = float(market["contract_value"])
+    bot_type = body.bot_type
+    margin_mode = "cross" if bot_type == "cross_margin_grid" else body.margin_mode
+    spacing_type = "geometric" if bot_type == "futures_moon" else body.spacing_type
+    direction = "long" if bot_type == "futures_moon" else body.direction
+
     wb = await get_wallet_breakdown(mode)
     available = float(wb["free_balance"])
+    bot_id = uuid.uuid4().hex[:12]
+    now_iso = utcnow_iso()
+
+    # === Futures DCA Bot path ===
+    if bot_type == "futures_dca":
+        if direction not in ("long", "short"):
+            raise HTTPException(status_code=400, detail="Futures DCA Bot supports Long or Short direction.")
+        if mark_price <= 0:
+            raise HTTPException(status_code=400, detail=f"No live mark price available for {market['symbol']}")
+        ladder = build_dca_ladder(
+            entry_price=mark_price,
+            direction=direction,
+            base_order_size=body.base_order_size,
+            safety_order_size=body.safety_order_size,
+            max_safety_orders=body.max_safety_orders,
+            price_deviation_pct=body.price_deviation_pct,
+            step_scale=body.step_scale,
+            volume_scale=body.volume_scale,
+            take_profit_pct=body.take_profit_pct,
+            contract_value=cv,
+            leverage=min(body.leverage, int(market["max_leverage"])),
+            tick_size=tick,
+        )
+        min_margin = float(ladder["min_required_margin"])
+        full_notional = float(ladder["total_notional"])
+        shortfall = max(0.0, max(min_margin, body.investment) - available)
+        insufficient = max(min_margin, body.investment) > available
+
+        if body.investment < min_margin:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Investment (${body.investment:.2f}) is below total DCA margin required (${min_margin:.2f}) for Base + {body.max_safety_orders} Safety Orders.",
+            )
+        if insufficient and not body.queue_if_insufficient_funds:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient free balance (${available:.2f} free, need ${max(min_margin, body.investment):.2f}, shortfall ${shortfall:.2f}).",
+            )
+
+        initial_status = "waiting_funds" if (insufficient and body.queue_if_insufficient_funds) else "running"
+        reserved_margin = 0.0 if initial_status == "waiting_funds" else round(body.investment, 6)
+        levels_disp = sorted([float(so["trigger_price"]) for so in ladder["safety_orders"]] + [mark_price, float(ladder["base_tp_price"])])
+        doc = {
+            "id": bot_id,
+            "bot_type": "futures_dca",
+            "symbol": market["symbol"],
+            "product_id": market["id"],
+            "mode": mode,
+            "testnet": testnet,
+            "region": region,
+            "direction": direction,
+            "spacing_type": "dca",
+            "bot_mode": "mode_c",
+            "lower_price": levels_disp[0],
+            "upper_price": levels_disp[-1],
+            "levels": levels_disp,
+            "grid_count": body.max_safety_orders,
+            "step_size": body.price_deviation_pct,
+            "contracts_per_grid": body.base_order_size,
+            "base_order_size": body.base_order_size,
+            "safety_order_size": body.safety_order_size,
+            "max_safety_orders": body.max_safety_orders,
+            "price_deviation_pct": body.price_deviation_pct,
+            "step_scale": body.step_scale,
+            "volume_scale": body.volume_scale,
+            "take_profit_pct": body.take_profit_pct,
+            "stop_loss_pct": body.stop_loss_pct,
+            "repeat_cycles": body.repeat_cycles,
+            "safety_orders_filled": 0,
+            "dca_tp_price": ladder["base_tp_price"],
+            "leverage": min(body.leverage, int(market["max_leverage"])),
+            "margin_mode": margin_mode,
+            "slippage_pct": float(body.slippage_pct),
+            "total_slippage_cost": 0.0,
+            "trading_fees": 0.0,
+            "funding_fees": 0.0,
+            "full_range_notional": round(full_notional, 6),
+            "min_required_margin": round(min_margin, 6),
+            "reserved_margin": reserved_margin,
+            "allocated_margin": round(min_margin, 6),
+            "extra_margin": round(max(0.0, body.investment - min_margin), 6),
+            "actual_investment": round(body.investment, 6),
+            "margin_used": 0.0,
+            "grid_profit": 0.0,
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "total_pnl": 0.0,
+            "net_pnl": 0.0,
+            "fills_count": 0,
+            "restart_count": 0,
+            "position_size": 0,
+            "entry_price": 0.0,
+            "liquidation_price": None,
+            "mark_price": mark_price,
+            "tick_size": tick,
+            "contract_value": cv,
+            "maker_fee": float(market["maker_fee"]),
+            "taker_fee": float(market["taker_fee"]),
+            "maintenance_margin": float(market.get("maintenance_margin", 0.5)),
+            "status": initial_status,
+            "status_reason": f"Waiting for funds (shortfall ${shortfall:.2f})" if initial_status == "waiting_funds" else "",
+            "pnl_settled_to_wallet": False,
+            "started_at": now_iso,
+            "stopped_at": None,
+            "updated_at": now_iso,
+        }
+        await db.bots.insert_one(doc)
+        placement_info = None
+        if initial_status == "running":
+            if mode == "paper":
+                cnt = await start_dca_paper_cycle(doc, mark_price)
+                placement_info = {"placed": cnt, "failed": 0, "errors": [], "endpoint": "paper"}
+            else:
+                try:
+                    placement_info = await start_live_dca_bot_orders(doc, mark_price)
+                except DeltaApiError as exc:
+                    await db.bots.update_one({"id": bot_id}, {"$set": {"status": "error", "status_reason": exc.message, "reserved_margin": 0.0}})
+                    raise HTTPException(status_code=400, detail=f"Delta rejected DCA orders: {exc.message}")
+                if placement_info["placed"] == 0:
+                    err_txt = "; ".join(placement_info["errors"]) or "0 orders placed"
+                    await db.bots.update_one({"id": bot_id}, {"$set": {"status": "error", "status_reason": err_txt, "reserved_margin": 0.0}})
+                    raise HTTPException(status_code=400, detail=f"0 DCA orders placed on Delta: {err_txt}")
+        await record_event("info", "bot_created", f"Created Futures DCA Bot on {market['symbol']} [{initial_status}]", bot_id=bot_id)
+        fresh = await db.bots.find_one({"id": bot_id})
+        out = _strip_id(fresh or doc)
+        out["order_placement"] = placement_info
+        return out
+
+    # === Grid Bot paths (Futures Grid, Cross Margin Grids, Futures Moon) ===
+    lower_price = body.lower_price
+    upper_price = body.upper_price
+    grid_count = body.grid_count
+    leverage = body.leverage
+    if bot_type == "futures_moon" and (lower_price <= 0 or upper_price <= lower_price) and mark_price > 0:
+        lower_price = snap_price(max(tick, mark_price * 0.70), tick)
+        upper_price = snap_price(mark_price * 2.50, tick)
+        grid_count = 60
+        leverage = min(2, int(market["max_leverage"]))
+
     check = validate_grid_config(
-        lower_price=body.lower_price,
-        upper_price=body.upper_price,
-        grid_count=body.grid_count,
+        lower_price=lower_price,
+        upper_price=upper_price,
+        grid_count=grid_count,
         contracts_per_grid=body.contracts_per_grid,
-        leverage=body.leverage,
+        leverage=leverage,
         max_leverage=int(market["max_leverage"]),
         investment=body.investment,
         available_balance=available,
-        tick_size=float(market["tick_size"]),
-        contract_value=float(market["contract_value"]),
+        tick_size=tick,
+        contract_value=cv,
         min_size=int(market.get("min_size", 1)),
-        direction=body.direction,
-        spacing_type=body.spacing_type,
+        direction=direction,
+        spacing_type=spacing_type,
         allow_queue_insufficient=body.queue_if_insufficient_funds,
     )
     if not check["valid"]:
@@ -256,10 +497,7 @@ async def create_bot(body: CreateBotBody):
     shortfall = check["shortfall"]
     insufficient = bool(check["insufficient_funds"])
     extra_margin = max(0.0, body.investment - min_margin)
-    bot_id = uuid.uuid4().hex[:12]
-    mark_price = float(market["mark_price"] or 0.0)
-    max_pos = body.max_position or (body.grid_count * body.contracts_per_grid * 2)
-    now_iso = utcnow_iso()
+    max_pos = body.max_position or (grid_count * body.contracts_per_grid * 2)
 
     if insufficient and body.queue_if_insufficient_funds:
         initial_status = "waiting_funds"
@@ -271,30 +509,31 @@ async def create_bot(body: CreateBotBody):
         status_reason = ""
 
     liq = estimate_liquidation_price(
-        mark_price or ((body.lower_price + body.upper_price) / 2),
-        body.leverage,
-        "long" if body.direction == "hedged" else body.direction,
+        mark_price or ((lower_price + upper_price) / 2),
+        leverage,
+        "long" if direction == "hedged" else direction,
         float(market.get("maintenance_margin", 0.5)),
     )
 
     doc: dict[str, Any] = {
         "id": bot_id,
+        "bot_type": bot_type,
         "symbol": market["symbol"],
         "product_id": market["id"],
         "mode": mode,
         "testnet": testnet,
         "region": region,
-        "direction": body.direction,
-        "spacing_type": body.spacing_type,
+        "direction": direction,
+        "spacing_type": spacing_type,
         "bot_mode": body.bot_mode,
-        "lower_price": body.lower_price,
-        "upper_price": body.upper_price,
+        "lower_price": lower_price,
+        "upper_price": upper_price,
         "levels": levels,
-        "grid_count": body.grid_count,
+        "grid_count": grid_count,
         "step_size": check["step_size"],
         "contracts_per_grid": body.contracts_per_grid,
-        "leverage": body.leverage,
-        "margin_mode": body.margin_mode,
+        "leverage": leverage,
+        "margin_mode": margin_mode,
         "auto_reserve": body.auto_reserve,
         "open_initial_position": body.open_initial_position,
         "slippage_pct": float(body.slippage_pct),
@@ -523,7 +762,9 @@ async def stop_bot(bot_id: str, body: StopBotBody):
     prices = await market_service.get_live_prices([bot["symbol"]])
     mp = prices.get(bot["symbol"], float(bot.get("mark_price") or 0))
     if bot.get("mode") == "paper":
-        if bot.get("direction") == "hedged":
+        if bot.get("bot_type") == "futures_dca":
+            await stop_dca_paper_bot(bot, mark_price=mp, close_position=body.close_position, reason="manual_stop")
+        elif bot.get("direction") == "hedged":
             await stop_hedged_paper_bot(bot, mark_price=mp, reason="manual_stop", close_positions=body.close_position)
         else:
             await stop_paper_bot(bot, close_position=body.close_position, mark_price=mp, reason="manual_stop")
@@ -583,7 +824,9 @@ async def stop_all_bots(body: StopBotBody):
                 {"$set": {"status": "stopped", "status_reason": "emergency_stop_all", "stopped_at": utcnow_iso()}},
             )
         elif b.get("mode") == "paper":
-            if b.get("direction") == "hedged":
+            if b.get("bot_type") == "futures_dca":
+                await stop_dca_paper_bot(b, mark_price=mp, close_position=body.close_position, reason="emergency_stop_all")
+            elif b.get("direction") == "hedged":
                 await stop_hedged_paper_bot(b, mark_price=mp, reason="emergency_stop_all", close_positions=body.close_position)
             else:
                 await stop_paper_bot(b, close_position=body.close_position, mark_price=mp, reason="emergency_stop_all")

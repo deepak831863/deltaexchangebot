@@ -237,6 +237,32 @@ export function BotDetailsPage() {
         </div>
       )}
 
+      {/* DCA Bot Specific Card */}
+      {bot.bot_type === 'futures_dca' && (
+        <div className="bg-card border border-profit/30 rounded-2xl p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-num">
+          <div>
+            <span className="font-sans text-txt-muted block">Base / Safety Size</span>
+            <strong className="text-txt-primary">{bot.base_order_size ?? 1} / {bot.safety_order_size ?? 1}</strong>
+          </div>
+          <div>
+            <span className="font-sans text-txt-muted block">Safety Orders Filled</span>
+            <strong className="text-accent">{bot.safety_orders_filled ?? 0} / {bot.max_safety_orders ?? 5}</strong>
+          </div>
+          <div>
+            <span className="font-sans text-txt-muted block">Avg Entry Price</span>
+            <strong className="text-txt-primary">{bot.entry_price > 0 ? `$${fmtPrice(bot.entry_price, bot.tick_size)}` : '—'}</strong>
+          </div>
+          <div>
+            <span className="font-sans text-txt-muted block">Single TP Exit</span>
+            <strong className="text-profit">{bot.dca_tp_price ? `$${fmtPrice(bot.dca_tp_price, bot.tick_size)}` : '—'}</strong>
+          </div>
+          <div>
+            <span className="font-sans text-txt-muted block">Cycles Completed</span>
+            <strong className="text-txt-primary">{bot.restart_count ?? 0} ({bot.repeat_cycles ? 'Auto-repeat' : 'Single'})</strong>
+          </div>
+        </div>
+      )}
+
       {/* Dual-Side Independent Long & Short Cards */}
       {bot.direction === 'hedged' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

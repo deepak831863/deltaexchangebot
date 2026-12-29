@@ -136,6 +136,21 @@ export interface FinalReport {
   cycle?: number
 }
 
+export type BotType = 'futures_grid' | 'cross_margin_grid' | 'futures_dca' | 'futures_moon'
+
+export interface CrossMarginPool {
+  active_count: number
+  long_count: number
+  short_count: number
+  neutral_count: number
+  pool_total: number
+  long_upnl: number
+  short_upnl: number
+  combined_upnl: number
+  effective_equity: number
+  buffer_pct: number
+}
+
 export interface WalletBreakdown {
   mode: string
   total_balance: number
@@ -147,6 +162,7 @@ export interface WalletBreakdown {
 
 export interface BotSummary {
   id: string
+  bot_type?: BotType
   name?: string
   symbol: string
   mode: 'paper' | 'live'
@@ -200,6 +216,17 @@ export interface BotSummary {
   take_profit: number | null
   max_position: number
   max_loss_usd?: number | null
+  base_order_size?: number
+  safety_order_size?: number
+  max_safety_orders?: number
+  safety_orders_filled?: number
+  price_deviation_pct?: number
+  step_scale?: number
+  volume_scale?: number
+  take_profit_pct?: number
+  stop_loss_pct?: number | null
+  dca_tp_price?: number | null
+  repeat_cycles?: boolean
   status: 'running' | 'waiting_trigger' | 'waiting_funds' | 'paused' | 'stopped' | 'error'
   status_reason?: string
   final_report?: FinalReport | null

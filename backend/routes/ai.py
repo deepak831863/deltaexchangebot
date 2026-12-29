@@ -92,6 +92,8 @@ async def test_ai_connection():
         raise HTTPException(status_code=400, detail="No Gemini API key saved yet. Paste your key and click Save first.")
     key = decrypt_secret(enc)
     model = str(cfg.get("model") or DEFAULT_MODEL)
+    if model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        model = DEFAULT_MODEL
     try:
         reply = await test_gemini_key(key, model)
         return {"ok": True, "model": model, "reply": reply}

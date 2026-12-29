@@ -62,7 +62,7 @@ export function AiObserverPage() {
 
   // Gemini Settings form
   const [apiKey, setApiKey] = useState('')
-  const [model, setModel] = useState('gemini-2.5-flash')
+  const [model, setModel] = useState('gemini-3.5-flash-lite')
   const [intervalMin, setIntervalMin] = useState('30')
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -77,7 +77,7 @@ export function AiObserverPage() {
         ),
       ])
       setStatus(st)
-      setModel(st.model || 'gemini-2.5-flash')
+      setModel(st.model || 'gemini-3.5-flash-lite')
       setIntervalMin(String(st.interval_minutes || 30))
       setAlerts(al.alerts || [])
     } catch (err: any) {
@@ -356,9 +356,9 @@ export function AiObserverPage() {
           <div className="md:col-span-3">
             <label className="block text-[11px] text-txt-muted mb-1">Model</label>
             <select value={model} onChange={(e) => setModel(e.target.value)} className="w-full h-10 px-3 rounded-lg bg-input border border-border text-xs text-txt-primary">
-              <option value="gemini-2.5-flash">gemini-2.5-flash (Fast &amp; Cheap)</option>
-              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (Deep Analysis)</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Recommended · Fast &amp; Cheap)</option>
+              <option value="gemini-3.5-flash">gemini-3.5-flash (Balanced)</option>
+              <option value="gemini-3.5-pro">gemini-3.5-pro (Deep Analysis)</option>
             </select>
           </div>
           <div className="md:col-span-2">

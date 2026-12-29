@@ -278,6 +278,12 @@ class AiNewsObserver:
                 {"$set": {"last_scan_at": now_iso, "last_error": "", "last_engine": used_engine}},
                 upsert=True,
             )
+            # Auto-prune oldest alerts beyond 200 to keep VPS/MongoDB memory lean
+            total_alerts = await db.ai_alerts.count_documents({})
+            if total_alerts > 200:
+                oldest = await db.ai_alerts.find({}, {"id": 1}).sort("created_at", 1).limit(total_alerts - 200).to_list(length=500)
+                if oldest:
+                    await db.ai_alerts.delete_many({"id": {"$in": [d["id"] for d in oldest]}})
             conn_log.info("AiNewsObserver scan done: %d new alerts (engine=%s)", inserted, used_engine)
             return {"ok": True, "new_alerts": inserted, "checked": len(fresh), "engine": used_engine}
         except Exception as exc:

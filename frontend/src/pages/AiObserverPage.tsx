@@ -229,6 +229,30 @@ export function AiObserverPage() {
   const handleDeleteAlert = async (id: string) => {
     await apiRequest(`/api/ai/alerts/${id}`, { method: 'DELETE' }).catch(() => {})
     setAlerts((prev) => prev.filter((a) => a.id !== id))
+    loadAll()
+  }
+
+  const handleClearRead = async () => {
+    if (!window.confirm('Delete all read news alerts to free memory?')) return
+    try {
+      const res = await apiRequest<{ deleted: number }>('/api/ai/alerts/clear/read', { method: 'DELETE' })
+      toast.success(`Deleted ${res.deleted} read alert(s)`)
+      loadAll()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed deleting read alerts')
+    }
+  }
+
+  const handleDeleteAllAlerts = async () => {
+    if (!window.confirm('Delete ALL saved news alerts to free memory?')) return
+    try {
+      const res = await apiRequest<{ deleted: number }>('/api/ai/alerts/clear/all', { method: 'DELETE' })
+      setAlerts([])
+      setStatus((prev) => (prev ? { ...prev, unread_count: 0, high_unread_count: 0 } : prev))
+      toast.success(`Deleted all ${res.deleted} alert(s)`)
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed deleting all alerts')
+    }
   }
 
   const sentBadge = (s: string) =>
@@ -541,13 +565,28 @@ export function AiObserverPage() {
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-num text-[11px] text-txt-muted">{alerts.length} saved</span>
               <label className="inline-flex items-center gap-1.5 text-txt-muted cursor-pointer">
                 <input type="checkbox" checked={highOnly} onChange={(e) => setHighOnly(e.target.checked)} className="accent-loss" />
                 <span>High impact only</span>
               </label>
               <button onClick={handleReadAll} className="inline-flex items-center gap-1 text-accent hover:underline font-semibold whitespace-nowrap">
                 <CheckCheck className="w-4 h-4" /> Mark all read
+              </button>
+              <button
+                onClick={handleClearRead}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#232429] hover:bg-[#2E3037] border border-border text-txt-muted hover:text-txt-primary font-semibold whitespace-nowrap"
+                title="Delete all read alerts to free memory"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clear read
+              </button>
+              <button
+                onClick={handleDeleteAllAlerts}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-loss/15 hover:bg-loss/25 border border-loss/35 text-loss font-semibold whitespace-nowrap"
+                title="Delete ALL saved news alerts"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Delete all
               </button>
             </div>
           </div>

@@ -143,6 +143,20 @@ async def mark_all_read():
     return {"ok": True, "updated": res.modified_count}
 
 
+@router.delete("/alerts/clear/read")
+async def delete_read_alerts():
+    db = get_db()
+    res = await db.ai_alerts.delete_many({"read": True})
+    return {"ok": True, "deleted": res.deleted_count}
+
+
+@router.delete("/alerts/clear/all")
+async def delete_all_alerts():
+    db = get_db()
+    res = await db.ai_alerts.delete_many({})
+    return {"ok": True, "deleted": res.deleted_count}
+
+
 @router.delete("/alerts/{alert_id}")
 async def delete_alert(alert_id: str):
     db = get_db()

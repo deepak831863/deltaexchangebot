@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from backend.ai_observer import DEFAULT_MODEL, _get_ai_cfg, ai_observer, test_gemini_key
+from backend.ai_recommender import generate_recommendations, get_latest_recommendations
 from backend.db import get_db, utcnow_iso
 from backend.security import decrypt_secret, encrypt_secret, get_current_user, mask_api_key
 
@@ -145,3 +146,16 @@ async def delete_alert(alert_id: str):
     db = get_db()
     await db.ai_alerts.delete_one({"id": alert_id})
     return {"ok": True}
+
+
+@router.get("/recommendations")
+async def get_recommendations():
+    data = await get_latest_recommendations()
+    if not data:
+        data = await generate_recommendations()
+    return data
+
+
+@router.post("/recommendations/refresh")
+async def refresh_recommendations():
+    return await generate_recommendations()

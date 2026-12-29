@@ -18,13 +18,14 @@ import { ChartGridPreview } from '../components/ChartGridPreview'
 import { GridMechanismCard } from '../components/GridMechanismCard'
 import { StrategyManagerModal } from '../components/StrategyManagerModal'
 import { apiRequest, fmtPct, fmtPrice, fmtUsd } from '../api/client'
-import type { BotType, Candle, Market, Preset, WalletBreakdown } from '../types'
+import type { BotType, Candle, Market, Preset, RecommendationPick, WalletBreakdown } from '../types'
 import { useToast } from '../context/ToastContext'
 import { useSettings } from '../context/SettingsContext'
 
 interface GridCreateModalProps {
   market: Market
   onClose: () => void
+  initialSetup?: RecommendationPick['setup'] | null
 }
 
 const BOT_TYPE_OPTIONS: {
@@ -93,47 +94,51 @@ function computeLevels(
   return out
 }
 
-export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
+export function GridCreateModal({ market, onClose, initialSetup }: GridCreateModalProps) {
   const toast = useToast()
   const navigate = useNavigate()
   const { settings, badgeLabel } = useSettings()
 
-  const [botType, setBotType] = useState<BotType>('futures_grid')
+  const [botType, setBotType] = useState<BotType>(initialSetup?.bot_type || 'futures_grid')
   const [modeTab, setModeTab] = useState<'customize' | 'copy'>('customize')
-  const [direction, setDirection] = useState<'long' | 'short' | 'neutral'>('long')
-  const [spacingType, setSpacingType] = useState<'arithmetic' | 'geometric'>('arithmetic')
+  const [direction, setDirection] = useState<'long' | 'short' | 'neutral'>(initialSetup?.direction || 'long')
+  const [spacingType, setSpacingType] = useState<'arithmetic' | 'geometric'>(
+    initialSetup?.spacing_type === 'geometric' ? 'geometric' : 'arithmetic'
+  )
   const [lowerPrice, setLowerPrice] = useState(() =>
-    String(snapToTick(market.mark_price * 0.95, market.tick_size))
+    String(initialSetup?.lower_price || snapToTick(market.mark_price * 0.95, market.tick_size))
   )
   const [upperPrice, setUpperPrice] = useState(() =>
-    String(snapToTick(market.mark_price * 1.05, market.tick_size))
+    String(initialSetup?.upper_price || snapToTick(market.mark_price * 1.05, market.tick_size))
   )
-  const [gridCount, setGridCount] = useState('12')
+  const [gridCount, setGridCount] = useState(String(initialSetup?.grid_count || 12))
   const [contractsPerGrid, setContractsPerGrid] = useState('1')
   const [investment, setInvestment] = useState('250')
-  const [leverage, setLeverage] = useState(Math.min(2, market.max_leverage))
-  const [marginMode, setMarginMode] = useState<'isolated' | 'cross'>('isolated')
+  const [leverage, setLeverage] = useState(Math.min(initialSetup?.leverage || 2, market.max_leverage))
+  const [marginMode, setMarginMode] = useState<'isolated' | 'cross'>(initialSetup?.margin_mode || 'isolated')
   const [autoReserve, setAutoReserve] = useState(true)
-  const [openInitialPosition, setOpenInitialPosition] = useState(true)
+  const [openInitialPosition, setOpenInitialPosition] = useState(
+    initialSetup ? initialSetup.open_initial_position : true
+  )
   const [showGuide, setShowGuide] = useState(false)
   const [previewGrids, setPreviewGrids] = useState(true)
   const [triggerPrice, setTriggerPrice] = useState('')
-  const [stopLoss, setStopLoss] = useState('')
-  const [takeProfit, setTakeProfit] = useState('')
+  const [stopLoss, setStopLoss] = useState(initialSetup?.stop_loss ? String(initialSetup.stop_loss) : '')
+  const [takeProfit, setTakeProfit] = useState(initialSetup?.take_profit ? String(initialSetup.take_profit) : '')
   const [maxLossUsd, setMaxLossUsd] = useState('')
   const [slippagePct, setSlippagePct] = useState(() => String(settings?.default_slippage_pct ?? 0.05))
   const [queueIfInsufficient, setQueueIfInsufficient] = useState(false)
 
   // Futures DCA specific fields
-  const [baseOrderSize, setBaseOrderSize] = useState('1')
-  const [safetyOrderSize, setSafetyOrderSize] = useState('1')
-  const [maxSafetyOrders, setMaxSafetyOrders] = useState('5')
-  const [priceDeviationPct, setPriceDeviationPct] = useState('1.5')
-  const [stepScale, setStepScale] = useState('1.2')
-  const [volumeScale, setVolumeScale] = useState('1.5')
-  const [takeProfitPct, setTakeProfitPct] = useState('1.2')
-  const [stopLossPct, setStopLossPct] = useState('')
-  const [repeatCycles, setRepeatCycles] = useState(true)
+  const [baseOrderSize, setBaseOrderSize] = useState(String(initialSetup?.dca?.base_order_size || 1))
+  const [safetyOrderSize, setSafetyOrderSize] = useState(String(initialSetup?.dca?.safety_order_size || 1))
+  const [maxSafetyOrders, setMaxSafetyOrders] = useState(String(initialSetup?.dca?.max_safety_orders || 5))
+  const [priceDeviationPct, setPriceDeviationPct] = useState(String(initialSetup?.dca?.price_deviation_pct || 1.5))
+  const [stepScale, setStepScale] = useState(String(initialSetup?.dca?.step_scale || 1.2))
+  const [volumeScale, setVolumeScale] = useState(String(initialSetup?.dca?.volume_scale || 1.5))
+  const [takeProfitPct, setTakeProfitPct] = useState(String(initialSetup?.dca?.take_profit_pct || 1.2))
+  const [stopLossPct, setStopLossPct] = useState(initialSetup?.dca?.stop_loss_pct ? String(initialSetup.dca.stop_loss_pct) : '')
+  const [repeatCycles, setRepeatCycles] = useState(initialSetup?.dca?.repeat_cycles ?? true)
 
   const [candles, setCandles] = useState<Candle[]>([])
   const [resolution, setResolution] = useState<'1m' | '5m' | '15m' | '1h' | '4h' | '1d'>('1h')

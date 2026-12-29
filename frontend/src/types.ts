@@ -312,3 +312,68 @@ export interface AiAlert {
   read: boolean
   created_at: string
 }
+
+export interface RecommendationPick {
+  symbol: string
+  name: string
+  category: 'crypto' | 'stocks' | 'commodities'
+  is_rwa: boolean
+  score: number
+  risk_level: 'Low' | 'Medium' | 'High'
+  horizon: string
+  mark_price: number
+  tick_size: number
+  contract_value: number
+  max_leverage: number
+  maker_fee: number
+  stats_30d: {
+    low: number
+    high: number
+    swing_pct: number
+    change_pct: number
+    pos_in_range_pct: number
+    efficiency_ratio: number
+    daily_atr_pct: number
+    volume_24h_m: number
+    funding_8h_pct: number
+    regime: string
+    news_bias: string
+    news_count: number
+  }
+  setup: {
+    bot_type: BotType
+    direction: 'long' | 'short' | 'neutral'
+    spacing_type: 'arithmetic' | 'geometric' | 'dca'
+    lower_price: number
+    upper_price: number
+    grid_count: number
+    leverage: number
+    margin_mode: 'isolated' | 'cross'
+    stop_loss: number | null
+    take_profit: number | null
+    open_initial_position: boolean
+    net_profit_per_grid_pct: number
+    dca: {
+      base_order_size: number
+      safety_order_size: number
+      max_safety_orders: number
+      price_deviation_pct: number
+      step_scale: number
+      volume_scale: number
+      take_profit_pct: number
+      stop_loss_pct: number
+      repeat_cycles: boolean
+    } | null
+  }
+  reasons: string[]
+  risks: string[]
+}
+
+export interface RecommendationsPayload {
+  generated_at: string
+  horizon: string
+  summary: string
+  summary_engine: string
+  total_scanned: number
+  picks: RecommendationPick[]
+}

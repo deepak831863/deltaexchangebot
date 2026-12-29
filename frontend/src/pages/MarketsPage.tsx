@@ -6,6 +6,7 @@ import { useToast } from '../context/ToastContext'
 import { useLiveTickers } from '../hooks/useLiveTickers'
 import { GridCreateModal } from './GridCreateModal'
 import { BulkRwaModal } from './BulkRwaModal'
+import { GridMechanismCard } from '../components/GridMechanismCard'
 
 type MarketTab = 'all' | 'rwa' | 'favourites' | 'crypto' | 'commodities' | 'stocks' | 'spot'
 
@@ -402,6 +403,11 @@ export function MarketsPage() {
             </table>
           </div>
         )}
+      </div>
+
+      {/* Clear visual explanation of Grid Trading mechanics */}
+      <div className="mt-6">
+        <GridMechanismCard />
       </div>
 
       {/* Grid Create Modal (receives live-updated market!) */}

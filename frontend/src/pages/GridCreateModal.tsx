@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { Modal } from '../components/Modal'
 import { ChartGridPreview } from '../components/ChartGridPreview'
+import { GridMechanismCard } from '../components/GridMechanismCard'
 import { StrategyManagerModal } from '../components/StrategyManagerModal'
 import { apiRequest, fmtPct, fmtPrice, fmtUsd } from '../api/client'
 import type { BotType, Candle, Market, Preset, WalletBreakdown } from '../types'
@@ -113,7 +114,8 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
   const [leverage, setLeverage] = useState(Math.min(2, market.max_leverage))
   const [marginMode, setMarginMode] = useState<'isolated' | 'cross'>('isolated')
   const [autoReserve, setAutoReserve] = useState(true)
-  const [openInitialPosition, setOpenInitialPosition] = useState(false)
+  const [openInitialPosition, setOpenInitialPosition] = useState(true)
+  const [showGuide, setShowGuide] = useState(false)
   const [previewGrids, setPreviewGrids] = useState(true)
   const [triggerPrice, setTriggerPrice] = useState('')
   const [stopLoss, setStopLoss] = useState('')
@@ -154,6 +156,7 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
     setBotType(next)
     if (next === 'futures_moon') {
       setDirection('long')
+      setOpenInitialPosition(true)
       setSpacingType('geometric')
       setMarginMode('isolated')
       setGridCount('60')
@@ -165,6 +168,7 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
       toast.info('Futures Moon preset applied (-30% to +150%, geometric, 60 grids, 2x Long)')
     } else if (next === 'cross_margin_grid') {
       setMarginMode('cross')
+      setOpenInitialPosition(direction !== 'neutral')
       toast.info('Cross Margin mode enabled — shared margin pool across active cross grids')
     } else if (next === 'futures_dca') {
       if (direction === 'neutral') setDirection('long')
@@ -172,6 +176,7 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
       setMarginMode('isolated')
       setSpacingType('arithmetic')
       setGridCount('12')
+      setOpenInitialPosition(direction !== 'neutral')
       if (market.mark_price > 0) {
         setLowerPrice(String(snapToTick(market.mark_price * 0.95, market.tick_size)))
         setUpperPrice(String(snapToTick(market.mark_price * 1.05, market.tick_size)))
@@ -294,6 +299,15 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
       blockers.push(`Insufficient free balance (${fmtUsd(wallet.free_balance)} free; shortfall ${fmtUsd(shortfall)}).`)
     }
 
+    const eps = market.mark_price * 0.0002
+    const aboveCount = botType === 'futures_dca' ? 0 : levels.filter((p) => p > market.mark_price + eps).length
+    const belowCount = botType === 'futures_dca' ? 0 : levels.filter((p) => p < market.mark_price - eps).length
+    const totalSplit = Math.max(1, aboveCount + belowCount)
+    const upperPct = (aboveCount / totalSplit) * 100
+    const lowerPct = (belowCount / totalSplit) * 100
+    const outOfRange =
+      !isDca && validRange && market.mark_price > 0 && (market.mark_price < numLow || market.mark_price > numHigh)
+
     return {
       profitGrossPct,
       profitNetPct,
@@ -303,6 +317,11 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
       insufficientFunds,
       shortfall,
       blockers,
+      aboveCount,
+      belowCount,
+      upperPct,
+      lowerPct,
+      outOfRange,
       canCreate: blockers.length === 0,
     }
   }, [botType, dcaCalc, levels, numContracts, leverage, numLow, numHigh, numGrids, numInvest, takeProfitPct, market, wallet.free_balance, queueIfInsufficient])
@@ -499,17 +518,73 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
               </table>
             </div>
           ) : (
-            <div className="rounded-xl bg-[#1C1D22] border border-border p-3.5 flex items-center justify-between">
-              <div>
-                <p className="text-xs text-txt-muted">Profit per grid (after fees)</p>
-                <p className="text-[11px] font-num text-txt-muted mt-0.5">
-                  gross {calc.profitGrossPct.toFixed(3)}% − 2×fee {calc.feeRoundTripPct.toFixed(3)}%
-                </p>
+            <div className="space-y-3">
+              {/* Live Launch Capital Split Bar */}
+              {levels.length > 0 && market.mark_price > 0 && (
+                <div className="rounded-xl bg-page border border-border p-3.5 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold">
+                    <span className="text-txt-primary">Launch Capital Split (at ${fmtPrice(market.mark_price, market.tick_size)})</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowGuide((v) => !v)}
+                      className="text-accent hover:text-accent-hover underline text-[10px]"
+                    >
+                      {showGuide ? 'Hide guide' : 'How it works'}
+                    </button>
+                  </div>
+                  <div className="h-2.5 rounded-full overflow-hidden flex border border-border bg-[#212226]">
+                    <div
+                      className="bg-loss/75 transition-all"
+                      style={{ width: `${calc.upperPct}%` }}
+                      title={`${calc.aboveCount} upper SELL orders`}
+                    />
+                    <div
+                      className="bg-profit/75 transition-all"
+                      style={{ width: `${calc.lowerPct}%` }}
+                      title={`${calc.belowCount} lower BUY orders`}
+                    />
+                  </div>
+                  <div className="flex justify-between text-[10px] text-txt-muted font-num gap-2 flex-wrap">
+                    <span>
+                      <strong className="text-loss">{calc.aboveCount}</strong> upper SELLs ({calc.upperPct.toFixed(0)}%)
+                      {direction === 'long' && openInitialPosition
+                        ? ' — bought at launch'
+                        : direction === 'neutral'
+                        ? ' — short entries above'
+                        : ''}
+                    </span>
+                    <span>
+                      <strong className="text-profit">{calc.belowCount}</strong> lower BUYs ({calc.lowerPct.toFixed(0)}%)
+                      {direction === 'short' && openInitialPosition
+                        ? ' — shorted at launch'
+                        : ' — USDT reserved'}
+                    </span>
+                  </div>
+                  {calc.outOfRange && (
+                    <div className="flex items-start gap-1.5 text-[10px] text-accent pt-1">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Live price is outside range: {market.mark_price > numHigh ? '100% in USDT (above Upper Limit — waits for re-entry).' : '100% in token/BUY side (below Lower Limit — waits for rebound).'}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="rounded-xl bg-[#1C1D22] border border-border p-3.5 flex items-center justify-between">
+                <div>
+                  <p className="text-xs text-txt-muted">Profit per grid (after fees)</p>
+                  <p className="text-[11px] font-num text-txt-muted mt-0.5">
+                    gross {calc.profitGrossPct.toFixed(3)}% − 2×fee {calc.feeRoundTripPct.toFixed(3)}%
+                  </p>
+                </div>
+                <span className={`font-num text-lg font-bold ${calc.profitNetPct > 0 ? 'text-profit' : 'text-loss'}`}>
+                  {calc.profitNetPct >= 0 ? '+' : ''}
+                  {calc.profitNetPct.toFixed(3)}%
+                </span>
               </div>
-              <span className={`font-num text-lg font-bold ${calc.profitNetPct > 0 ? 'text-profit' : 'text-loss'}`}>
-                {calc.profitNetPct >= 0 ? '+' : ''}
-                {calc.profitNetPct.toFixed(3)}%
-              </span>
+
+              {showGuide && <GridMechanismCard compact />}
             </div>
           )}
         </div>
@@ -573,7 +648,10 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
                     <button
                       key={d}
                       type="button"
-                      onClick={() => setDirection(d)}
+                      onClick={() => {
+                        setDirection(d)
+                        setOpenInitialPosition(d !== 'neutral')
+                      }}
                       className={`py-2 rounded-lg border text-xs font-bold capitalize ${
                         direction === d
                           ? d === 'long'
@@ -703,6 +781,25 @@ export function GridCreateModal({ market, onClose }: GridCreateModalProps) {
                 </div>
                 <input type="range" min={1} max={market.max_leverage} step={1} value={leverage} onChange={(e) => setLeverage(parseInt(e.target.value, 10))} className="w-full accent-slider" />
               </div>
+
+              {botType !== 'futures_dca' && (
+                <label className="inline-flex items-center gap-2 text-[11px] text-txt-primary cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={direction === 'neutral' ? false : openInitialPosition}
+                    disabled={direction === 'neutral'}
+                    onChange={(e) => setOpenInitialPosition(e.target.checked)}
+                    className="accent-accent"
+                  />
+                  <span>
+                    {direction === 'neutral'
+                      ? 'Neutral opens ZERO position at launch (buys below, sells above)'
+                      : direction === 'short'
+                      ? 'Open partial initial SHORT at launch for lower buy-back grids'
+                      : 'Open partial initial BUY at launch for upper SELL grids (Pionex style)'}
+                  </span>
+                </label>
+              )}
 
               {/* Wallet & Margin Allocation Breakdown */}
               <div className="rounded-xl bg-page border border-border p-3 space-y-1 text-xs">

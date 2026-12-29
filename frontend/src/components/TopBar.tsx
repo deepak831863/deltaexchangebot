@@ -1,20 +1,56 @@
-import React from 'react'
-import { NavLink } from 'react-router-dom'
-import { BarChart3, Bot, ClipboardList, Settings, LogOut, Menu, X } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { NavLink, useNavigate } from 'react-router-dom'
+import { BarChart3, Bot, ClipboardList, Settings, LogOut, Menu, X, Sparkles, Bell } from 'lucide-react'
+import { apiRequest } from '../api/client'
+import type { AiAlert, AiStatus } from '../types'
 import { useSettings } from '../context/SettingsContext'
 import { useAuth } from '../context/AuthContext'
+import { useToast } from '../context/ToastContext'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Markets', icon: BarChart3, end: true },
   { to: '/bots', label: 'My Bots', icon: Bot, end: false },
   { to: '/delta', label: 'Delta Orders', icon: ClipboardList, end: false },
+  { to: '/ai', label: 'AI News', icon: Sparkles, end: false },
   { to: '/settings', label: 'Settings', icon: Settings, end: false },
 ]
 
 export function TopBar() {
   const { badgeLabel, badgeTone } = useSettings()
   const { logout, username } = useAuth()
+  const toast = useToast()
+  const navigate = useNavigate()
   const [mobileOpen, setMobileOpen] = React.useState(false)
+  const [unreadCount, setUnreadCount] = useState(0)
+  const [bellOpen, setBellOpen] = useState(false)
+  const [latestAlerts, setLatestAlerts] = useState<AiAlert[]>([])
+  const lastUnreadRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    const poll = () =>
+      apiRequest<AiStatus>('/api/ai/status')
+        .then((st) => {
+          if (lastUnreadRef.current !== null && st.unread_count > lastUnreadRef.current) {
+            toast.info(`New AI news alert (${st.unread_count} unread) — check AI News!`)
+          }
+          lastUnreadRef.current = st.unread_count
+          setUnreadCount(st.unread_count)
+        })
+        .catch(() => {})
+    poll()
+    const iv = setInterval(poll, 30000)
+    return () => clearInterval(iv)
+  }, [toast])
+
+  const openBell = () => {
+    const next = !bellOpen
+    setBellOpen(next)
+    if (next) {
+      apiRequest<{ alerts: AiAlert[] }>('/api/ai/alerts?limit=5')
+        .then((r) => setLatestAlerts(r.alerts || []))
+        .catch(() => {})
+    }
+  }
 
   const badgeStyles =
     badgeTone === 'live'
@@ -61,8 +97,57 @@ export function TopBar() {
           </nav>
         </div>
 
-        {/* Right: Mode badge + Logout */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Right: Notification Bell + Mode badge + Logout */}
+        <div className="flex items-center gap-2.5 shrink-0 relative">
+          <button
+            onClick={openBell}
+            className="relative inline-flex items-center justify-center w-8 h-8 rounded-lg border border-border bg-card text-txt-muted hover:text-txt-primary hover:border-[#3A3C42] transition-colors"
+            title="AI News Notifications"
+            aria-label="AI News Notifications"
+          >
+            <Bell className="w-4 h-4" />
+            {unreadCount > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-white text-[10px] font-bold flex items-center justify-center font-num">
+                {unreadCount > 99 ? '99+' : unreadCount}
+              </span>
+            )}
+          </button>
+
+          {bellOpen && (
+            <div className="absolute right-0 top-11 w-80 max-w-[90vw] bg-card border border-border rounded-xl shadow-2xl overflow-hidden z-50">
+              <div className="px-3.5 py-2.5 border-b border-border flex items-center justify-between">
+                <span className="text-xs font-bold text-txt-primary">AI Long-Term Alerts</span>
+                <button
+                  onClick={() => { setBellOpen(false); navigate('/ai') }}
+                  className="text-[11px] font-semibold text-accent hover:underline"
+                >
+                  Open AI News →
+                </button>
+              </div>
+              {latestAlerts.length === 0 ? (
+                <div className="p-4 text-xs text-txt-muted text-center">No alerts yet.</div>
+              ) : (
+                <div className="divide-y divide-border/70 max-h-72 overflow-y-auto">
+                  {latestAlerts.map((a) => (
+                    <button
+                      key={a.id}
+                      onClick={() => { setBellOpen(false); navigate('/ai') }}
+                      className="w-full text-left px-3.5 py-2.5 hover:bg-[#1E1F24] space-y-1"
+                    >
+                      <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase">
+                        <span className={a.sentiment === 'bullish' ? 'text-profit' : a.sentiment === 'bearish' ? 'text-loss' : 'text-accent'}>
+                          {a.sentiment}
+                        </span>
+                        <span className="text-txt-muted">· {a.long_term_impact} · {a.category}</span>
+                      </div>
+                      <p className="text-xs text-txt-primary line-clamp-2 leading-snug">{a.title}</p>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <NavLink
             to="/settings"
             className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold tracking-wide transition-opacity hover:opacity-90 ${badgeStyles}`}

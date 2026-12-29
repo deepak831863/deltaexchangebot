@@ -281,3 +281,34 @@ export interface PortfolioSnapshot {
   total_pnl: number
   running_count: number
 }
+
+export interface AiStatus {
+  enabled: boolean
+  model: string
+  interval_minutes: number
+  has_key: boolean
+  gemini_api_key_masked: string
+  last_scan_at: string | null
+  last_engine: string
+  last_error: string
+  scanning: boolean
+  unread_count: number
+  high_unread_count: number
+}
+
+export interface AiAlert {
+  id: string
+  title: string
+  summary: string
+  category: 'crypto' | 'stocks' | 'rwa' | 'commodities'
+  affected_symbols: string[]
+  sentiment: 'bullish' | 'bearish' | 'neutral' | 'volatile'
+  long_term_impact: 'high' | 'medium' | 'low'
+  time_horizon: string
+  bot_advice: string
+  source_url: string
+  pub_date: string
+  engine: string
+  read: boolean
+  created_at: string
+}

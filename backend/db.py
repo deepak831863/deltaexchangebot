@@ -52,6 +52,8 @@ async def _ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db.fills.create_index([("bot_id", 1), ("timestamp", -1)])
     await db.pnl_snapshots.create_index([("timestamp", 1)])
     await db.events.create_index([("timestamp", -1)])
+    await db.ai_alerts.create_index("dedupe_hash", unique=True)
+    await db.ai_alerts.create_index([("created_at", -1)])
 
 
 async def _seed_defaults(db: AsyncIOMotorDatabase) -> None:

@@ -9,6 +9,7 @@ import { MarketsPage } from './pages/MarketsPage'
 import { MyBotsPage } from './pages/MyBotsPage'
 import { BotDetailsPage } from './pages/BotDetailsPage'
 import { DeltaOrdersPage } from './pages/DeltaOrdersPage'
+import { AiObserverPage } from './pages/AiObserverPage'
 import { SettingsPage } from './pages/SettingsPage'
 
 function AppShell() {
@@ -41,6 +42,7 @@ function AppShell() {
             <Route path="/bots" element={<MyBotsPage />} />
             <Route path="/bots/:id" element={<BotDetailsPage />} />
             <Route path="/delta" element={<DeltaOrdersPage />} />
+            <Route path="/ai" element={<AiObserverPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

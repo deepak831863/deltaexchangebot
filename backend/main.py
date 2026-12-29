@@ -6,11 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from backend.ai_observer import ai_observer
 from backend.auth_routes import ensure_admin_seeded, router as auth_router
 from backend.config import ROOT_DIR, settings
 from backend.db import close_db, connect_db, get_db
 from backend.live_prices import live_price_hub
 from backend.logging_setup import conn_log, setup_logging
+from backend.routes.ai import router as ai_router
 from backend.routes.bots import router as bots_router
 from backend.routes.delta_account import router as delta_account_router
 from backend.routes.markets import router as markets_router
@@ -27,8 +29,10 @@ async def lifespan(app: FastAPI):
     cfg = await get_db().settings.find_one({"_id": "app_settings"}) or {}
     live_price_hub.start(region=cfg.get("region", "india"))
     bot_worker.start()
+    ai_observer.start()
     conn_log.info("Delta GridBot backend started")
     yield
+    await ai_observer.stop()
     await bot_worker.shutdown()
     await live_price_hub.stop()
     conn_log.info("Delta GridBot backend shutting down (exchange orders left live)")
@@ -55,6 +59,7 @@ app.include_router(settings_router)
 app.include_router(delta_account_router)
 app.include_router(bots_router)
 app.include_router(portfolio_router)
+app.include_router(ai_router)
 
 
 @app.get("/api/health")

@@ -44,6 +44,21 @@ const BOT_LABELS: Record<string, string> = {
   futures_moon: 'Futures Moon',
 }
 
+function formatDateTime(val?: string | null): string {
+  if (!val) return '—'
+  const d = new Date(val)
+  if (Number.isNaN(d.getTime())) return val
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  })
+}
+
 export function AiObserverPage() {
   const toast = useToast()
   const [view, setView] = useState<PageView>('setups')
@@ -418,7 +433,7 @@ export function AiObserverPage() {
           </div>
           <span className="text-txt-muted font-num text-[11px] flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5" />
-            Last news scan: {status?.last_scan_at ? new Date(status.last_scan_at).toLocaleString() : 'Never'}
+            Last news scan: {status?.last_scan_at ? formatDateTime(status.last_scan_at) : 'Never'}
           </span>
         </div>
 
@@ -440,7 +455,7 @@ export function AiObserverPage() {
                   1-Week to 1-Month Portfolio Recommendation
                 </h2>
                 <span className="text-[11px] font-num text-txt-muted">
-                  Engine: {recs.summary_engine} · Updated {new Date(recs.generated_at).toLocaleString()}
+                  Engine: {recs.summary_engine} · Updated {formatDateTime(recs.generated_at)}
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-txt-primary leading-relaxed">{recs.summary}</p>
@@ -635,11 +650,14 @@ export function AiObserverPage() {
                           {a.bot_advice}
                         </p>
                       )}
-                      <div className="flex flex-wrap items-center gap-4 text-[11px] text-txt-muted">
-                        <span>{new Date(a.created_at).toLocaleString()}</span>
-                        <span className="font-num">Engine: {a.engine}</span>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-txt-muted font-num">
+                        {a.pub_date && (
+                          <span>Published: <strong className="text-txt-primary font-medium">{formatDateTime(a.pub_date)}</strong></span>
+                        )}
+                        <span>Detected: <strong className="text-txt-primary font-medium">{formatDateTime(a.created_at)}</strong></span>
+                        <span>Engine: {a.engine}</span>
                         {a.source_url && (
-                          <a href={a.source_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent hover:underline">
+                          <a href={a.source_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-accent hover:underline font-sans">
                             Read source <ExternalLink className="w-3 h-3" />
                           </a>
                         )}

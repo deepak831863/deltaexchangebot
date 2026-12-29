@@ -24,7 +24,25 @@ export function TopBar() {
   const [unreadCount, setUnreadCount] = useState(0)
   const [bellOpen, setBellOpen] = useState(false)
   const [latestAlerts, setLatestAlerts] = useState<AiAlert[]>([])
+  const [nowText, setNowText] = useState('')
   const lastUnreadRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    const tick = () =>
+      setNowText(
+        new Date().toLocaleString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        })
+      )
+    tick()
+    const iv = setInterval(tick, 1000)
+    return () => clearInterval(iv)
+  }, [])
 
   useEffect(() => {
     const poll = () =>
@@ -97,8 +115,13 @@ export function TopBar() {
           </nav>
         </div>
 
-        {/* Right: Notification Bell + Mode badge + Logout */}
+        {/* Right: Live Clock + Notification Bell + Mode badge + Logout */}
         <div className="flex items-center gap-2.5 shrink-0 relative">
+          {nowText && (
+            <span className="hidden lg:inline-flex items-center px-2.5 py-1 rounded-lg bg-card border border-border font-num text-[11px] text-txt-muted whitespace-nowrap">
+              {nowText}
+            </span>
+          )}
           <button
             onClick={openBell}
             className="relative inline-flex items-center justify-center w-8 h-8 rounded-lg border border-border bg-card text-txt-muted hover:text-txt-primary hover:border-[#3A3C42] transition-colors"
@@ -141,6 +164,15 @@ export function TopBar() {
                         <span className="text-txt-muted">· {a.long_term_impact} · {a.category}</span>
                       </div>
                       <p className="text-xs text-txt-primary line-clamp-2 leading-snug">{a.title}</p>
+                      <p className="text-[10px] font-num text-txt-muted">
+                        {new Date(a.pub_date || a.created_at).toLocaleString('en-IN', {
+                          day: '2-digit',
+                          month: 'short',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          hour12: true,
+                        })}
+                      </p>
                     </button>
                   ))}
                 </div>

@@ -768,12 +768,12 @@ async def stop_bot(bot_id: str, body: StopBotBody):
             await stop_hedged_paper_bot(bot, mark_price=mp, reason="manual_stop", close_positions=body.close_position)
         else:
             await stop_paper_bot(bot, close_position=body.close_position, mark_price=mp, reason="manual_stop")
+        return {"ok": True}
     else:
         if bot.get("direction") == "hedged":
-            await stop_live_hedged_bot(bot, close_position=body.close_position, reason="manual_stop")
+            return await stop_live_hedged_bot(bot, close_position=body.close_position, reason="manual_stop")
         else:
-            await stop_live_bot(bot, close_position=body.close_position, reason="manual_stop")
-    return {"ok": True}
+            return await stop_live_bot(bot, close_position=body.close_position, reason="manual_stop")
 
 
 @router.post("/bots/{bot_id}/add-margin")
@@ -816,6 +816,9 @@ async def stop_all_bots(body: StopBotBody):
     ).to_list(length=500)
     prices = await market_service.get_live_prices([b["symbol"] for b in active]) if active else {}
     stopped = 0
+    all_errors: list[str] = []
+    remaining_orders_total = 0
+    remaining_positions_total = 0
     for b in active:
         mp = prices.get(b["symbol"], float(b.get("mark_price") or 0))
         if b.get("status") == "waiting_funds":
@@ -832,9 +835,20 @@ async def stop_all_bots(body: StopBotBody):
                 await stop_paper_bot(b, close_position=body.close_position, mark_price=mp, reason="emergency_stop_all")
         else:
             if b.get("direction") == "hedged":
-                await stop_live_hedged_bot(b, close_position=body.close_position, reason="emergency_stop_all")
+                res = await stop_live_hedged_bot(b, close_position=body.close_position, reason="emergency_stop_all")
             else:
-                await stop_live_bot(b, close_position=body.close_position, reason="emergency_stop_all")
+                res = await stop_live_bot(b, close_position=body.close_position, reason="emergency_stop_all")
+            remaining_orders_total += int(res.get("remaining_orders") or 0)
+            if res.get("remaining_position"):
+                remaining_positions_total += abs(int(res.get("remaining_position") or 0))
+            if res.get("errors"):
+                all_errors.extend([f"{b['symbol']}: {e}" for e in res["errors"]])
         stopped += 1
-    await record_event("critical", "stop_all", f"Emergency Stop All halted {stopped} bot(s)")
-    return {"ok": True, "stopped_count": stopped}
+    await record_event("critical", "stop_all", f"Emergency Stop All halted {stopped} bot(s) (remaining_orders={remaining_orders_total}, errors={len(all_errors)})")
+    return {
+        "ok": remaining_orders_total == 0 and remaining_positions_total == 0 and len(all_errors) == 0,
+        "stopped_count": stopped,
+        "remaining_orders": remaining_orders_total,
+        "remaining_positions": remaining_positions_total,
+        "errors": all_errors,
+    }

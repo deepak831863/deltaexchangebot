@@ -130,6 +130,37 @@ def is_bot_client_order_id(client_order_id: str | None) -> bool:
     return bool(client_order_id and str(client_order_id).startswith("g"))
 
 
+def client_order_id_belongs_to_bot(
+    client_order_id: str | None,
+    bot_id: str,
+    leg: str | None = None,
+) -> bool:
+    """Return True if a Delta client_order_id was created by the given bot.
+
+    Matches all client_order_id formats:
+      - Grid / Cross Margin / Moon: g<short8>...
+      - DCA:                        gD<short7>...
+      - Hedged L/S:                 gL<short8>... / gS<short8>...
+    """
+    if not client_order_id or not bot_id:
+        return False
+    cid = str(client_order_id)
+    if not cid.startswith("g"):
+        return False
+    clean_id = bot_id.replace("-", "")
+    short8 = clean_id[:8]
+    short7 = clean_id[:7]
+    if leg:
+        lg = leg.upper()
+        return cid.startswith(f"g{lg}{short8}")
+    return (
+        cid.startswith(f"g{short8}")
+        or cid.startswith(f"gD{short7}")
+        or cid.startswith(f"gL{short8}")
+        or cid.startswith(f"gS{short8}")
+    )
+
+
 def apply_slippage_price(
     price: float,
     side: str,

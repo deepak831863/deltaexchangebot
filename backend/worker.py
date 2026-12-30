@@ -16,6 +16,7 @@ from backend.delta_client import DeltaApiError, DeltaClient
 from backend.delta_ws import DeltaWebSocketClient
 from backend.grid_math import (
     apply_slippage_price,
+    client_order_id_belongs_to_bot,
     estimate_liquidation_price,
     format_price_str,
     is_bot_client_order_id,
@@ -929,83 +930,271 @@ async def start_live_dca_bot_orders(bot: dict[str, Any], mark_price: float) -> d
     }
 
 
-async def stop_live_bot(bot: dict[str, Any], close_position: bool, reason: str = "manual_stop") -> None:
+def _is_already_gone_error(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(
+        tok in low
+        for tok in ("order_not_found", "not found", "already cancelled", "already canceled", "already filled", "closed", "cancelled")
+    )
+
+
+async def _cancel_bot_orders_on_exchange(
+    client: DeltaClient,
+    bot: dict[str, Any],
+    local_orders: list[dict[str, Any]],
+    leg_code: str | None = None,
+) -> dict[str, Any]:
+    """Cancel ALL open orders on Delta belonging to this bot (remote sweep + local DB fallback).
+
+    Never cancels manual orders or orders belonging to other bots.
+    """
+    bot_id = bot["id"]
+    pid = int(bot["product_id"])
+    relevant_local = [
+        o for o in local_orders
+        if not leg_code or str(o.get("leg") or "L").upper() == leg_code.upper()
+    ]
+    known_exids = {str(o["exchange_order_id"]) for o in relevant_local if o.get("exchange_order_id")}
+    targets: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    def _collect_remote(remote_list: list[dict[str, Any]]) -> None:
+        for ro in remote_list:
+            oid = str(ro.get("id") or "")
+            if not oid:
+                continue
+            cid = str(ro.get("client_order_id") or "")
+            if client_order_id_belongs_to_bot(cid, bot_id, leg=leg_code) or oid in known_exids:
+                targets[oid] = {
+                    "id": oid,
+                    "product_id": int(ro.get("product_id") or pid),
+                    "client_order_id": cid,
+                }
+
+    # 1. Fetch live open orders directly from Delta (catches orders missing from MongoDB!)
+    try:
+        remote_orders = await client.get_open_orders(product_id=pid)
+        _collect_remote(remote_orders)
+    except DeltaApiError as exc:
+        errors.append(f"Fetch open orders (product {pid}): {exc.message}")
+        errors_log.warning("stop fetch open orders(%d) failed for bot %s: %s", pid, bot_id, exc.message)
+
+    # Also check unfiltered open orders in case an order exists on a different resolved product_id
+    try:
+        all_remote = await client.get_open_orders(product_id=None)
+        _collect_remote(all_remote)
+    except DeltaApiError:
+        pass
+
+    # 2. Include any local DB orders with exchange_order_id not yet in targets
+    for o in relevant_local:
+        exid = str(o.get("exchange_order_id") or "")
+        if exid and exid not in targets and not exid.startswith("paper-"):
+            targets[exid] = {
+                "id": exid,
+                "product_id": pid,
+                "client_order_id": str(o.get("client_order_id") or ""),
+            }
+
+    cancelled_ids: set[str] = set()
+    for oid, info in list(targets.items()):
+        try:
+            await client.cancel_order(oid, info["product_id"])
+            cancelled_ids.add(oid)
+            orders_log.info("[LIVE STOP] CANCELLED %s oid=%s cid=%s", bot["symbol"], oid, info["client_order_id"])
+        except DeltaApiError as exc:
+            if _is_already_gone_error(exc.message):
+                cancelled_ids.add(oid)
+            else:
+                errors.append(f"Cancel order {oid}: {exc.message}")
+                errors_log.warning("Cancel order %s failed: %s", oid, exc.message)
+
+    # 3. Verify directly against Delta that ZERO orders for this bot remain open (retry once if needed)
+    remaining: dict[str, dict[str, Any]] = {}
+    for attempt in range(2):
+        if targets:
+            await asyncio.sleep(0.4)
+        try:
+            verify_orders = await client.get_open_orders(product_id=pid)
+        except DeltaApiError as exc:
+            if attempt == 0:
+                errors.append(f"Verify open orders failed: {exc.message}")
+            break
+        remaining = {}
+        for ro in verify_orders:
+            oid = str(ro.get("id") or "")
+            cid = str(ro.get("client_order_id") or "")
+            if oid and (client_order_id_belongs_to_bot(cid, bot_id, leg=leg_code) or oid in known_exids):
+                remaining[oid] = {
+                    "id": oid,
+                    "product_id": int(ro.get("product_id") or pid),
+                    "client_order_id": cid,
+                }
+        if not remaining:
+            break
+        if attempt == 0:
+            for oid, info in list(remaining.items()):
+                try:
+                    await client.cancel_order(oid, info["product_id"])
+                    cancelled_ids.add(oid)
+                except DeltaApiError as exc:
+                    if not _is_already_gone_error(exc.message):
+                        errors.append(f"Retry cancel {oid}: {exc.message}")
+
+    return {
+        "cancelled_count": len(cancelled_ids),
+        "remaining_ids": list(remaining.keys()),
+        "remaining_count": len(remaining),
+        "errors": errors,
+    }
+
+
+async def _close_verified_position_on_exchange(
+    client: DeltaClient,
+    bot: dict[str, Any],
+    cid: str,
+) -> dict[str, Any]:
+    """Close actual exchange position using reduce-only market order and verify flat."""
+    pid = int(bot["product_id"])
+    errors: list[str] = []
+    actual_size = 0
+    try:
+        remote_positions = await client.get_positions()
+        for rp in remote_positions:
+            if int(rp.get("product_id") or -1) == pid:
+                actual_size = int(float(rp.get("size") or 0))
+                break
+    except DeltaApiError as exc:
+        msg = f"Could not verify exchange position before close: {exc.message}"
+        errors_log.error("[LIVE STOP] %s (%s)", msg, bot["symbol"])
+        return {"closed": False, "remaining_position": None, "errors": [msg]}
+
+    if actual_size == 0:
+        return {"closed": True, "remaining_position": 0, "errors": []}
+
+    close_side = "sell" if actual_size > 0 else "buy"
+    try:
+        await client.place_order(
+            product_id=pid,
+            size=abs(actual_size),
+            side=close_side,
+            order_type="market_order",
+            post_only=False,
+            reduce_only=True,
+            client_order_id=cid,
+        )
+        orders_log.info("[LIVE STOP] CLOSE %s %s %d (reduce-only market) cid=%s", bot["symbol"], close_side, abs(actual_size), cid)
+    except DeltaApiError as exc:
+        msg = f"Close position ({close_side} {abs(actual_size)}): {exc.message}"
+        errors.append(msg)
+        errors_log.error("[LIVE STOP] %s (%s)", msg, bot["symbol"])
+        return {"closed": False, "remaining_position": actual_size, "errors": errors}
+
+    # Verify exchange position is actually flat
+    await asyncio.sleep(0.5)
+    remaining_pos = 0
+    try:
+        verify_positions = await client.get_positions()
+        for rp in verify_positions:
+            if int(rp.get("product_id") or -1) == pid:
+                remaining_pos = int(float(rp.get("size") or 0))
+                break
+    except DeltaApiError as exc:
+        errors.append(f"Verify position after close failed: {exc.message}")
+        return {"closed": False, "remaining_position": None, "errors": errors}
+
+    if remaining_pos != 0:
+        errors.append(f"Position still open on Delta: {remaining_pos} contracts remaining")
+    return {"closed": remaining_pos == 0, "remaining_position": remaining_pos, "errors": errors}
+
+
+async def stop_live_bot(bot: dict[str, Any], close_position: bool, reason: str = "manual_stop") -> dict[str, Any]:
     db = get_db()
     now_iso = utcnow_iso()
+    cancelled_count = 0
+    remaining_ids: list[str] = []
+    position_closed = not close_position
+    remaining_position: int | None = 0 if not close_position else None
+    all_errors: list[str] = []
+
     try:
         client = await DeltaClient.from_settings(require_keys=True)
         open_orders = await db.grid_orders.find(
             {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}}
-        ).to_list(length=2000)
-        for o in open_orders:
-            exid = o.get("exchange_order_id")
-            if exid:
-                try:
-                    await client.cancel_order(exid, int(bot["product_id"]))
-                except DeltaApiError as exc:
-                    errors_log.warning("Cancel order %s failed: %s", exid, exc.message)
+        ).to_list(length=4000)
+
+        cancel_res = await _cancel_bot_orders_on_exchange(client, bot, open_orders)
+        cancelled_count = cancel_res["cancelled_count"]
+        remaining_ids = cancel_res["remaining_ids"]
+        all_errors.extend(cancel_res["errors"])
 
         if close_position:
-            # ALWAYS verify actual exchange position quantity before closing!
-            actual_size = 0
-            try:
-                remote_positions = await client.get_positions()
-                for rp in remote_positions:
-                    if int(rp.get("product_id") or -1) == int(bot["product_id"]):
-                        actual_size = int(float(rp.get("size") or 0))
-                        break
-            except DeltaApiError as exc:
-                errors_log.error("Could not verify exchange position before close for %s: %s", bot["symbol"], exc.message)
-                actual_size = 0
-
-            if actual_size != 0:
-                psize = actual_size
-                side = "sell" if psize > 0 else "buy"
-                cid = make_client_order_id(bot["id"], 998, side)
-                slip_pct = float(bot.get("slippage_pct", 0.0))
-                ref_px = float(bot.get("mark_price") or bot.get("entry_price") or 0.0)
-                if slip_pct > 0 and ref_px > 0:
-                    cap_px = apply_slippage_price(ref_px, side, slip_pct, float(bot["tick_size"]))
-                    await client.place_order(
-                        product_id=int(bot["product_id"]),
-                        size=abs(psize),
-                        side=side,
-                        order_type="limit_order",
-                        limit_price=format_price_str(cap_px, float(bot["tick_size"])),
-                        post_only=False,
-                        reduce_only=True,
-                        client_order_id=cid,
-                        time_in_force="ioc",
-                    )
-                else:
-                    await client.place_order(
-                        product_id=int(bot["product_id"]),
-                        size=abs(psize),
-                        side=side,
-                        order_type="market_order",
-                        post_only=False,
-                        reduce_only=True,
-                        client_order_id=cid,
-                    )
+            cid = make_client_order_id(bot["id"], 998, "sell")
+            close_res = await _close_verified_position_on_exchange(client, bot, cid)
+            position_closed = close_res["closed"]
+            remaining_position = close_res["remaining_position"]
+            all_errors.extend(close_res["errors"])
     except DeltaApiError as exc:
-        errors_log.error("Error stopping live bot %s: %s", bot["id"], exc.message)
+        msg = f"Error stopping live bot {bot['symbol']}: {exc.message}"
+        all_errors.append(msg)
+        errors_log.error(msg)
 
-    await db.grid_orders.update_many(
-        {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
-        {"$set": {"status": "cancelled", "updated_at": now_iso}},
+    # Only mark orders cancelled in MongoDB if they are NOT confirmed still open on Delta
+    if remaining_ids:
+        await db.grid_orders.update_many(
+            {
+                "bot_id": bot["id"],
+                "status": {"$in": ["open", "partial"]},
+                "exchange_order_id": {"$nin": remaining_ids},
+            },
+            {"$set": {"status": "cancelled", "updated_at": now_iso}},
+        )
+    else:
+        await db.grid_orders.update_many(
+            {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
+            {"$set": {"status": "cancelled", "updated_at": now_iso}},
+        )
+
+    status_reason = reason
+    if remaining_ids or (close_position and not position_closed) or all_errors:
+        parts = [reason]
+        if remaining_ids:
+            parts.append(f"{len(remaining_ids)} order(s) still open")
+        if close_position and not position_closed:
+            parts.append(f"position still open ({remaining_position})")
+        if all_errors:
+            parts.append(all_errors[0][:120])
+        status_reason = " | ".join(parts)
+
+    bot_update: dict[str, Any] = {
+        "status": "stopped",
+        "status_reason": status_reason,
+        "stopped_at": now_iso,
+        "reserved_margin": 0.0,
+        "updated_at": now_iso,
+    }
+    if close_position and position_closed and remaining_position == 0:
+        bot_update["position_size"] = 0
+        bot_update["entry_price"] = 0.0
+        bot_update["unrealized_pnl"] = 0.0
+    elif remaining_position is not None:
+        bot_update["position_size"] = remaining_position
+
+    await db.bots.update_one({"id": bot["id"]}, {"$set": bot_update})
+    await record_event(
+        "warning" if (remaining_ids or (close_position and not position_closed) or all_errors) else "info",
+        "bot_stopped",
+        f"Live bot {bot['symbol']} stopped: cancelled={cancelled_count}, remaining_orders={len(remaining_ids)}, pos_closed={position_closed} ({reason})",
+        bot_id=bot["id"],
     )
-    await db.bots.update_one(
-        {"id": bot["id"]},
-        {
-            "$set": {
-                "status": "stopped",
-                "status_reason": reason,
-                "stopped_at": now_iso,
-                "updated_at": now_iso,
-            }
-        },
-    )
-    await record_event("info", "bot_stopped", f"Live bot {bot['symbol']} stopped ({reason})", bot_id=bot["id"])
+    return {
+        "ok": len(remaining_ids) == 0 and (not close_position or position_closed),
+        "cancelled_count": cancelled_count,
+        "remaining_orders": len(remaining_ids),
+        "position_closed": position_closed,
+        "remaining_position": remaining_position,
+        "errors": all_errors,
+    }
 
 
 async def start_live_hedged_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[str, Any]:
@@ -1153,14 +1342,16 @@ async def stop_live_hedged_bot(
     close_position: bool,
     reason: str = "manual_stop",
     keep_for_restart: bool = False,
-) -> None:
+) -> dict[str, Any]:
     """Cancel all Long+Short orders across both sub-accounts and close verified positions."""
     db = get_db()
     now_iso = utcnow_iso()
-    pid = int(bot["product_id"])
-    tick = float(bot.get("tick_size", 0.01))
-    slip_pct = float(bot.get("slippage_pct", 0.05))
     ref_px = float(bot.get("mark_price") or 0.0)
+    cancelled_total = 0
+    remaining_ids: list[str] = []
+    all_errors: list[str] = []
+    pos_closed_all = True
+    remaining_pos_total = 0
 
     open_orders = await db.grid_orders.find(
         {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}}
@@ -1169,52 +1360,39 @@ async def stop_live_hedged_bot(
     for role_name, leg_code, close_side in (("primary", "L", "sell"), ("hedge_short", "S", "buy")):
         try:
             cli = await DeltaClient.from_settings(require_keys=True, role=role_name)
-            for o in open_orders:
-                if str(o.get("leg") or "L").upper() == leg_code and o.get("exchange_order_id"):
-                    try:
-                        await cli.cancel_order(o["exchange_order_id"], pid)
-                    except DeltaApiError as exc:
-                        errors_log.warning("Cancel %s order %s failed: %s", leg_code, o["exchange_order_id"], exc.message)
+            cancel_res = await _cancel_bot_orders_on_exchange(cli, bot, open_orders, leg_code=leg_code)
+            cancelled_total += cancel_res["cancelled_count"]
+            remaining_ids.extend(cancel_res["remaining_ids"])
+            all_errors.extend([f"[{leg_code}] {e}" for e in cancel_res["errors"]])
 
             if close_position:
-                actual_size = 0
-                for rp in await cli.get_positions():
-                    if int(rp.get("product_id") or -1) == pid:
-                        actual_size = int(float(rp.get("size") or 0))
-                        break
-                if actual_size != 0:
-                    side_to_close = "sell" if actual_size > 0 else "buy"
-                    cid = make_hedge_client_order_id(bot["id"], leg_code, 998, side_to_close)
-                    if slip_pct > 0 and ref_px > 0:
-                        cap_px = apply_slippage_price(ref_px, side_to_close, slip_pct, tick)
-                        await cli.place_order(
-                            product_id=pid,
-                            size=abs(actual_size),
-                            side=side_to_close,
-                            order_type="limit_order",
-                            limit_price=format_price_str(cap_px, tick),
-                            post_only=False,
-                            reduce_only=True,
-                            client_order_id=cid,
-                            time_in_force="ioc",
-                        )
-                    else:
-                        await cli.place_order(
-                            product_id=pid,
-                            size=abs(actual_size),
-                            side=side_to_close,
-                            order_type="market_order",
-                            post_only=False,
-                            reduce_only=True,
-                            client_order_id=cid,
-                        )
+                cid = make_hedge_client_order_id(bot["id"], leg_code, 998, close_side)
+                close_res = await _close_verified_position_on_exchange(cli, bot, cid)
+                if not close_res["closed"]:
+                    pos_closed_all = False
+                if close_res["remaining_position"]:
+                    remaining_pos_total += abs(int(close_res["remaining_position"]))
+                all_errors.extend([f"[{leg_code}] {e}" for e in close_res["errors"]])
         except DeltaApiError as exc:
-            errors_log.error("Error stopping live hedged %s leg on %s: %s", leg_code, bot["symbol"], exc.message)
+            msg = f"[{leg_code}] Error stopping live hedged leg on {bot['symbol']}: {exc.message}"
+            all_errors.append(msg)
+            pos_closed_all = False
+            errors_log.error(msg)
 
-    await db.grid_orders.update_many(
-        {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
-        {"$set": {"status": "cancelled", "updated_at": now_iso}},
-    )
+    if remaining_ids:
+        await db.grid_orders.update_many(
+            {
+                "bot_id": bot["id"],
+                "status": {"$in": ["open", "partial"]},
+                "exchange_order_id": {"$nin": remaining_ids},
+            },
+            {"$set": {"status": "cancelled", "updated_at": now_iso}},
+        )
+    else:
+        await db.grid_orders.update_many(
+            {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
+            {"$set": {"status": "cancelled", "updated_at": now_iso}},
+        )
 
     report = _build_final_report(bot, ref_px, reason)
     if keep_for_restart:
@@ -1223,12 +1401,22 @@ async def stop_live_hedged_bot(
             {"$inc": {"restart_count": 1}, "$push": {"cycle_reports": report}, "$set": {"updated_at": now_iso}},
         )
     else:
+        status_reason = reason
+        if remaining_ids or (close_position and not pos_closed_all) or all_errors:
+            parts = [reason]
+            if remaining_ids:
+                parts.append(f"{len(remaining_ids)} order(s) still open")
+            if close_position and not pos_closed_all:
+                parts.append(f"position still open ({remaining_pos_total})")
+            if all_errors:
+                parts.append(all_errors[0][:120])
+            status_reason = " | ".join(parts)
         await db.bots.update_one(
             {"id": bot["id"]},
             {
                 "$set": {
                     "status": "stopped",
-                    "status_reason": reason,
+                    "status_reason": status_reason,
                     "stopped_at": now_iso,
                     "final_report": report,
                     "reserved_margin": 0.0,
@@ -1236,7 +1424,20 @@ async def stop_live_hedged_bot(
                 }
             },
         )
-        await record_event("info", "hedged_live_stopped", f"Live Hedged bot {bot['symbol']} stopped ({reason})", bot_id=bot["id"])
+        await record_event(
+            "warning" if (remaining_ids or (close_position and not pos_closed_all) or all_errors) else "info",
+            "hedged_live_stopped",
+            f"Live Hedged bot {bot['symbol']} stopped: cancelled={cancelled_total}, remaining={len(remaining_ids)}, pos_closed={pos_closed_all} ({reason})",
+            bot_id=bot["id"],
+        )
+    return {
+        "ok": len(remaining_ids) == 0 and (not close_position or pos_closed_all),
+        "cancelled_count": cancelled_total,
+        "remaining_orders": len(remaining_ids),
+        "position_closed": pos_closed_all if close_position else True,
+        "remaining_position": remaining_pos_total if close_position else 0,
+        "errors": all_errors,
+    }
 
 
 bot_worker = BotWorker()

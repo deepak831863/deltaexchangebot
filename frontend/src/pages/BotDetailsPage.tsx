@@ -73,11 +73,25 @@ export function BotDetailsPage() {
   const handleStop = async () => {
     if (!bot) return
     try {
-      await apiRequest(`/api/bots/${bot.id}/stop`, {
+      const res = await apiRequest<{
+        ok: boolean
+        cancelled_count?: number
+        remaining_orders?: number
+        position_closed?: boolean
+        remaining_position?: number | null
+        errors?: string[]
+      }>(`/api/bots/${bot.id}/stop`, {
         method: 'POST',
         body: JSON.stringify({ close_position: closePos }),
       })
-      toast.success(`Bot ${bot.symbol} stopped`)
+      if (res.ok === false || (res.remaining_orders ?? 0) > 0 || (closePos && res.position_closed === false)) {
+        const errDetail = res.errors?.slice(0, 2).join('; ') || `Remaining orders: ${res.remaining_orders ?? 0}, position: ${res.remaining_position ?? 'unknown'}`
+        toast.error(`Stopped ${bot.symbol} with issues — ${errDetail}`)
+      } else if (typeof res.cancelled_count === 'number') {
+        toast.success(`Stopped ${bot.symbol} — cancelled ${res.cancelled_count} order(s)${closePos ? ', position closed' : ''}`)
+      } else {
+        toast.success(`Bot ${bot.symbol} stopped`)
+      }
       setStopOpen(false)
       loadDetails()
     } catch (err: any) {

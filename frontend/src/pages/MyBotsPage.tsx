@@ -108,11 +108,25 @@ export function MyBotsPage() {
     if (!stopTarget) return
     setStopping(true)
     try {
-      await apiRequest(`/api/bots/${stopTarget.id}/stop`, {
+      const res = await apiRequest<{
+        ok: boolean
+        cancelled_count?: number
+        remaining_orders?: number
+        position_closed?: boolean
+        remaining_position?: number | null
+        errors?: string[]
+      }>(`/api/bots/${stopTarget.id}/stop`, {
         method: 'POST',
         body: JSON.stringify({ close_position: closePosOnStop }),
       })
-      toast.success(`Stopped ${stopTarget.symbol} bot`)
+      if (res.ok === false || (res.remaining_orders ?? 0) > 0 || (closePosOnStop && res.position_closed === false)) {
+        const errDetail = res.errors?.slice(0, 2).join('; ') || `Remaining orders: ${res.remaining_orders ?? 0}, position: ${res.remaining_position ?? 'unknown'}`
+        toast.error(`Stopped ${stopTarget.symbol} with issues — ${errDetail}`)
+      } else if (typeof res.cancelled_count === 'number') {
+        toast.success(`Stopped ${stopTarget.symbol} — cancelled ${res.cancelled_count} order(s)${closePosOnStop ? ', position closed' : ''}`)
+      } else {
+        toast.success(`Stopped ${stopTarget.symbol} bot`)
+      }
       setStopTarget(null)
       loadData()
     } catch (err: any) {
@@ -147,11 +161,21 @@ export function MyBotsPage() {
 
   const handleStopAll = async () => {
     try {
-      await apiRequest('/api/bots/stop-all', {
+      const res = await apiRequest<{
+        ok: boolean
+        stopped_count?: number
+        remaining_orders?: number
+        remaining_positions?: number
+        errors?: string[]
+      }>('/api/bots/stop-all', {
         method: 'POST',
-        body: JSON.stringify({ close_positions: true }),
+        body: JSON.stringify({ close_position: true }),
       })
-      toast.success('Emergency Stop All executed')
+      if (res.ok === false || (res.remaining_orders ?? 0) > 0 || (res.remaining_positions ?? 0) > 0) {
+        toast.error(`Stop All finished with warnings — ${res.errors?.[0] || `${res.remaining_orders ?? 0} orders / ${res.remaining_positions ?? 0} pos open`}`)
+      } else {
+        toast.success(`Emergency Stop All halted ${res.stopped_count ?? 0} bot(s)`)
+      }
       setStopAllOpen(false)
       loadData()
     } catch (err: any) {

@@ -179,14 +179,14 @@ class DeltaClient:
         except Exception:
             pass
 
-    async def request(
+    async def request_with_meta(
         self,
         method: str,
         path: str,
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         auth: bool = True,
-    ) -> Any:
+    ) -> tuple[Any, dict[str, Any]]:
         if not path.startswith("/"):
             path = "/" + path
         qs = build_query_string(params)
@@ -243,19 +243,55 @@ class DeltaClient:
 
         await self._record_success()
         conn_log.debug("Delta API OK %s %s", method.upper(), path)
-        return data.get("result") if isinstance(data, dict) and "result" in data else data
+        if isinstance(data, dict):
+            result = data.get("result") if "result" in data else data
+            meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+            return result, meta
+        return data, {}
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        auth: bool = True,
+    ) -> Any:
+        result, _ = await self.request_with_meta(method, path, params=params, body=body, auth=auth)
+        return result
 
     # --- Account Endpoints ---
     async def get_wallet_balances(self) -> list[dict[str, Any]]:
         res = await self.request("GET", "/v2/wallet/balances", auth=True)
         return res if isinstance(res, list) else []
 
-    async def get_open_orders(self, product_id: int | None = None) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"states": "open,pending"}
-        if product_id is not None:
-            params["product_id"] = product_id
-        res = await self.request("GET", "/v2/orders", params=params, auth=True)
-        return res if isinstance(res, list) else []
+    async def get_open_orders(self, product_id: int | None = None, page_size: int = 100) -> list[dict[str, Any]]:
+        """Fetch ALL open/pending orders using cursor pagination (up to 1,000 orders)."""
+        all_orders: list[dict[str, Any]] = []
+        after: str | None = None
+        seen_ids: set[str] = set()
+        for _ in range(10):
+            params: dict[str, Any] = {"states": "open,pending", "page_size": int(page_size)}
+            if product_id is not None:
+                params["product_id"] = int(product_id)
+            if after:
+                params["after"] = after
+            res, meta = await self.request_with_meta("GET", "/v2/orders", params=params, auth=True)
+            rows = res if isinstance(res, list) else []
+            if not rows:
+                break
+            for row in rows:
+                rid = str(row.get("id") or "")
+                if rid and rid in seen_ids:
+                    continue
+                if rid:
+                    seen_ids.add(rid)
+                all_orders.append(row)
+            next_after = meta.get("after") if isinstance(meta, dict) else None
+            if not next_after or len(rows) < page_size:
+                break
+            after = str(next_after)
+        return all_orders
 
     async def get_order_history(self, page_size: int = 50) -> list[dict[str, Any]]:
         res = await self.request("GET", "/v2/orders/history", params={"page_size": page_size}, auth=True)

@@ -447,14 +447,15 @@ class BotWorker:
                         {"$set": {"status": "cancelled", "updated_at": utcnow_iso()}},
                     )
 
-            rpos = pos_by_pid.get(int(bot.get("product_id") or -1))
+            pid = int(bot.get("product_id") or -1)
+            rpos = pos_by_pid.get(pid)
+            rpnl = float(bot.get("realized_pnl", 0.0))
             if rpos:
                 psize = int(float(rpos.get("size") or 0))
                 ep = float(rpos.get("entry_price") or 0.0)
                 liq = float(rpos.get("liquidation_price") or 0.0) or None
                 cv = float(bot.get("contract_value", 1.0))
-                upnl = compute_unrealized_pnl(psize, ep, px, cv) if px > 0 else 0.0
-                rpnl = float(bot.get("realized_pnl", 0.0))
+                upnl = compute_unrealized_pnl(psize, ep, px, cv) if px > 0 and psize != 0 else 0.0
                 await db.bots.update_one(
                     {"id": bot["id"]},
                     {
@@ -464,6 +465,20 @@ class BotWorker:
                             "liquidation_price": liq,
                             "unrealized_pnl": round(upnl, 6),
                             "total_pnl": round(rpnl + upnl, 6),
+                            "mark_price": px,
+                            "updated_at": utcnow_iso(),
+                        }
+                    },
+                )
+            else:
+                await db.bots.update_one(
+                    {"id": bot["id"]},
+                    {
+                        "$set": {
+                            "position_size": 0,
+                            "entry_price": 0.0,
+                            "unrealized_pnl": 0.0,
+                            "total_pnl": round(rpnl, 6),
                             "mark_price": px,
                             "updated_at": utcnow_iso(),
                         }
@@ -647,7 +662,17 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
     tick_size = float(exchange_prod.get("tick_size") or bot["tick_size"] or 0.01)
     leverage = int(bot["leverage"])
 
-    # Update bot document if exchange symbol / product_id / tick_size differed
+    # Fetch fresh mark price directly from the active execution endpoint (Demo/Testnet/Live!)
+    live_ref_px = mark_price
+    try:
+        ticker = await client.get_ticker(resolved_symbol)
+        t_mark = float(ticker.get("mark_price") or ticker.get("close") or 0.0)
+        if t_mark > 0:
+            live_ref_px = t_mark
+    except DeltaApiError as exc:
+        errors_log.warning("get_ticker(%s) fallback to cached mark_price %.4f: %s", resolved_symbol, mark_price, exc.message)
+
+    # Update bot document if exchange symbol / product_id / tick_size / mark_price differed
     await db.bots.update_one(
         {"id": bot["id"]},
         {
@@ -655,6 +680,7 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
                 "product_id": product_id,
                 "exchange_symbol": resolved_symbol,
                 "tick_size": tick_size,
+                "mark_price": live_ref_px,
                 "updated_at": utcnow_iso(),
             }
         },
@@ -667,7 +693,7 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
 
     planned, init_signed_qty = plan_initial_orders(
         levels=bot["levels"],
-        mark_price=mark_price,
+        mark_price=live_ref_px,
         direction=bot["direction"],
         contracts_per_grid=int(bot["contracts_per_grid"]),
         open_initial_position=bool(bot.get("open_initial_position", False)),
@@ -676,44 +702,84 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
     placed = 0
     failed = 0
     errs: list[str] = []
+    now_iso = utcnow_iso()
+    init_actual_size = 0
+    init_entry_px = 0.0
 
     if init_signed_qty != 0:
         init_side = "buy" if init_signed_qty > 0 else "sell"
+        init_qty = abs(init_signed_qty)
         cid = make_client_order_id(bot["id"], 999, init_side)
-        slip_pct = float(bot.get("slippage_pct", 0.0))
         try:
-            if slip_pct > 0 and mark_price > 0:
-                cap_px = apply_slippage_price(mark_price, init_side, slip_pct, tick_size)
-                await client.place_order(
-                    product_id=product_id,
-                    size=abs(init_signed_qty),
-                    side=init_side,
-                    order_type="limit_order",
-                    limit_price=format_price_str(cap_px, tick_size),
-                    post_only=False,
-                    reduce_only=False,
-                    client_order_id=cid,
-                    time_in_force="ioc",
+            # Use market_order so Pionex-style initial buy/sell executes immediately instead of
+            # being silently cancelled by a tight IOC limit cap against a stale mark price.
+            init_res = await client.place_order(
+                product_id=product_id,
+                size=init_qty,
+                side=init_side,
+                order_type="market_order",
+                post_only=False,
+                reduce_only=False,
+                client_order_id=cid,
+            )
+            await asyncio.sleep(0.5)
+            # Verify actual filled position on Delta before placing reduce-only profit orders
+            try:
+                for rp in await client.get_positions():
+                    if int(rp.get("product_id") or -1) == product_id:
+                        init_actual_size = int(float(rp.get("size") or 0))
+                        init_entry_px = float(rp.get("entry_price") or live_ref_px)
+                        break
+            except DeltaApiError as exc:
+                errors_log.warning("[LIVE] Could not verify init position on %s: %s", resolved_symbol, exc.message)
+                init_actual_size = init_signed_qty
+                init_entry_px = float(init_res.get("average_fill_price") or live_ref_px)
+
+            fill_px = float(init_res.get("average_fill_price") or init_entry_px or live_ref_px)
+            if init_actual_size != 0:
+                placed += 1
+                await db.fills.insert_one({
+                    "id": uuid.uuid4().hex[:16],
+                    "bot_id": bot["id"],
+                    "symbol": resolved_symbol,
+                    "client_order_id": cid,
+                    "side": init_side,
+                    "expected_price": live_ref_px,
+                    "price": fill_px,
+                    "size": abs(init_actual_size),
+                    "fee": 0.0,
+                    "realized_pnl": 0.0,
+                    "level_index": -1,
+                    "timestamp": now_iso,
+                })
+                await db.bots.update_one(
+                    {"id": bot["id"]},
+                    {
+                        "$set": {
+                            "position_size": init_actual_size,
+                            "entry_price": init_entry_px or fill_px,
+                            "fills_count": 1,
+                            "updated_at": now_iso,
+                        }
+                    },
                 )
+                orders_log.info("[LIVE] INIT FILLED %s %s %d (verified pos=%d @ %.4f) cid=%s", resolved_symbol, init_side, init_qty, init_actual_size, fill_px, cid)
             else:
-                await client.place_order(
-                    product_id=product_id,
-                    size=abs(init_signed_qty),
-                    side=init_side,
-                    order_type="market_order",
-                    post_only=False,
-                    reduce_only=False,
-                    client_order_id=cid,
-                )
-            placed += 1
-            orders_log.info("[LIVE] INIT %s %s %d cid=%s", resolved_symbol, init_side, abs(init_signed_qty), cid)
+                failed += 1
+                errs.append(f"Initial {init_side} {init_qty} did not open a position on Delta (skipped reduce-only profit orders).")
+                errors_log.warning("[LIVE] Init order returned 0 position on %s cid=%s", resolved_symbol, cid)
         except DeltaApiError as exc:
             failed += 1
             errs.append(f"Initial position: {exc.message}")
             errors_log.warning("[LIVE] Init order rejected on %s: %s", resolved_symbol, exc.message)
 
-    now_iso = utcnow_iso()
+    remaining_reduce_qty = abs(init_actual_size) if (init_signed_qty > 0 and init_actual_size > 0) or (init_signed_qty < 0 and init_actual_size < 0) else 0
     for p in planned:
+        if p.reduce_only and init_signed_qty != 0:
+            if remaining_reduce_qty < p.size:
+                if len(errs) < 4:
+                    errs.append(f"Skipped reduce-only L{p.level_index} ({p.side} @ {p.price}): insufficient filled initial position.")
+                continue
         cid = make_client_order_id(bot["id"], p.level_index, p.side)
         try:
             res = await client.place_order(
@@ -742,6 +808,8 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
                 "created_at": now_iso,
                 "updated_at": now_iso,
             })
+            if p.reduce_only and init_signed_qty != 0:
+                remaining_reduce_qty -= p.size
             placed += 1
             orders_log.info("[LIVE] OPEN %s L%d %s %d @ %s cid=%s exid=%s", resolved_symbol, p.level_index, p.side, p.size, p.price, cid, res.get("id"))
         except DeltaApiError as exc:

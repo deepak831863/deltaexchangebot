@@ -369,3 +369,7 @@ class DeltaClient:
     async def get_products(self) -> list[dict[str, Any]]:
         res = await self.request("GET", "/v2/products", auth=False)
         return res if isinstance(res, list) else []
+
+    async def get_ticker(self, symbol: str) -> dict[str, Any]:
+        res = await self.request("GET", f"/v2/tickers/{symbol}", auth=False)
+        return res if isinstance(res, dict) else {}

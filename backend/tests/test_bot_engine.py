@@ -191,3 +191,85 @@ async def test_close_verified_position_uses_reduce_only_market_order():
     assert res["closed"] is True
     assert res["remaining_position"] == 0
     assert len(cli.placed) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_live_bot_uses_fresh_ticker_and_market_init(monkeypatch):
+    from backend import worker
+
+    class FakeCollection:
+        def __init__(self):
+            self.docs = []
+
+        async def insert_one(self, doc):
+            self.docs.append(dict(doc))
+
+        async def update_one(self, filt, upd):
+            return None
+
+    class FakeDB:
+        def __init__(self):
+            self.bots = FakeCollection()
+            self.grid_orders = FakeCollection()
+            self.fills = FakeCollection()
+
+    class FakeDelta:
+        base_url = "https://api.india.delta.exchange"
+
+        def __init__(self):
+            self.placed = []
+            self.pos = 0
+
+        async def get_products(self):
+            return [{"id": 27, "symbol": "BTCUSD", "contract_type": "perpetual_futures", "tick_size": "0.5"}]
+
+        async def get_ticker(self, symbol):
+            return {"mark_price": "50000.0"}
+
+        async def set_leverage(self, pid, lev):
+            return {}
+
+        async def get_positions(self):
+            return [{"product_id": 27, "size": self.pos, "entry_price": "50000.0"}] if self.pos else []
+
+        async def place_order(self, **kwargs):
+            self.placed.append(kwargs)
+            if kwargs["order_type"] == "market_order":
+                self.pos = kwargs["size"] if kwargs["side"] == "buy" else -kwargs["size"]
+                return {"id": 1, "average_fill_price": "50005.0"}
+            return {"id": len(self.placed) + 1}
+
+    fake_db = FakeDB()
+    fake_cli = FakeDelta()
+
+    monkeypatch.setattr(worker, "get_db", lambda: fake_db)
+    monkeypatch.setattr(worker.DeltaClient, "from_settings", classmethod(lambda cls, **kw: _async_val(fake_cli)))
+
+    async def _async_val(v):
+        return v
+
+    bot = {
+        "id": "abc123456789",
+        "symbol": "BTCUSD",
+        "product_id": 27,
+        "direction": "long",
+        "levels": [48000.0, 49000.0, 50000.0, 51000.0, 52000.0],
+        "contracts_per_grid": 1,
+        "leverage": 5,
+        "tick_size": 0.5,
+        "slippage_pct": 0.01,
+        "open_initial_position": True,
+    }
+    res = await worker.start_live_bot_orders(bot, mark_price=49000.0)  # stale caller price!
+
+    # Fresh ticker (50000) used: 2 below (48k, 49k) buys + 2 above (51k, 52k) reduce-only sells + 1 init market buy of 2
+    assert res["placed"] == 5
+    assert res["failed"] == 0
+    init_order = fake_cli.placed[0]
+    assert init_order["order_type"] == "market_order"
+    assert init_order["side"] == "buy"
+    assert init_order["size"] == 2
+    buys = [o for o in fake_cli.placed[1:] if o["side"] == "buy"]
+    sells = [o for o in fake_cli.placed[1:] if o["side"] == "sell"]
+    assert len(buys) == 2 and all(not o["reduce_only"] for o in buys)
+    assert len(sells) == 2 and all(o["reduce_only"] for o in sells)

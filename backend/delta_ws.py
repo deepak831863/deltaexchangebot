@@ -67,7 +67,7 @@ class DeltaWebSocketClient:
                     close_timeout=5,
                     family=socket.AF_INET,
                 ) as ws:
-                    # Authenticate
+                    # Authenticate and WAIT for key-auth confirmation before subscribing
                     ts = str(int(time.time()))
                     sig = sign_request(self.api_secret, "GET", ts, "/live")
                     await ws.send(json.dumps({
@@ -79,7 +79,27 @@ class DeltaWebSocketClient:
                         },
                     }))
 
-                    # Wait briefly for auth confirmation and subscribe
+                    authed = False
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline:
+                        raw_auth = await asyncio.wait_for(ws.recv(), timeout=max(0.5, deadline - time.monotonic()))
+                        try:
+                            auth_msg = json.loads(raw_auth)
+                        except Exception:
+                            continue
+                        if isinstance(auth_msg, dict) and auth_msg.get("type") == "key-auth":
+                            if auth_msg.get("success") is True:
+                                authed = True
+                            else:
+                                err_txt = str(auth_msg.get("message") or auth_msg.get("error") or auth_msg)
+                                raise RuntimeError(f"Delta WS key-auth rejected: {err_txt}")
+                            break
+                        if isinstance(auth_msg, dict):
+                            await self.on_event(auth_msg)
+
+                    if not authed:
+                        raise RuntimeError("Delta WS key-auth timed out before confirmation")
+
                     await ws.send(json.dumps({
                         "type": "subscribe",
                         "payload": {
@@ -94,7 +114,7 @@ class DeltaWebSocketClient:
                     self.connected = True
                     self.status_text = "Live stream connected"
                     backoff = 1.0
-                    conn_log.info("WS connected and subscribed to private channels")
+                    conn_log.info("WS authenticated and subscribed to private channels")
 
                     while not self._stop.is_set():
                         try:

@@ -231,6 +231,11 @@ export interface BotSummary {
   status_reason?: string
   final_report?: FinalReport | null
   cycle_reports?: FinalReport[]
+  ai_monitor_enabled?: boolean
+  ai_thesis?: string
+  ai_last_check_at?: string | null
+  ai_last_verdict?: AiMonitorVerdict | null
+  ai_monitor_history?: AiMonitorVerdict[]
   started_at: string
   stopped_at?: string | null
   tick_size: number
@@ -367,6 +372,61 @@ export interface RecommendationPick {
   }
   reasons: string[]
   risks: string[]
+}
+
+export interface AiMonitorVerdict {
+  checked_at: string
+  mark_price: number
+  action: 'HOLD' | 'STOP_CLOSE'
+  confidence: number
+  impact_scope: 'market_wide' | 'sector' | 'minor' | 'none'
+  reason: string
+  key_signal: string
+  engine: string
+  web_sources?: { title: string; url: string }[]
+  auto_stopped?: boolean
+}
+
+export interface AiSmartParamsResult {
+  symbol: string
+  mark_price: number
+  horizon: string
+  generated_at: string
+  engine: string
+  confidence: number
+  summary: string
+  params: {
+    bot_type: BotType
+    direction: 'long' | 'short' | 'neutral'
+    spacing_type: 'arithmetic' | 'geometric'
+    lower_price: number
+    upper_price: number
+    grid_count: number
+    leverage: number
+    stop_loss: number | null
+    take_profit: number | null
+    open_initial_position: boolean
+  }
+  launch_split: {
+    empty_level: number
+    buys_below: number
+    sells_above: number
+    estimate_margin_used: number
+    estimate_position_notional: number
+    estimate_coin_qty: number
+    contract_instant_contracts: number
+    contract_instant_margin: number
+    instant_margin_pct: number
+    instant_level_pct: number
+    min_pair_profit_pct: number
+    liquidation_price: number | null
+    liquidation_in_range: boolean
+  }
+  stats: Record<string, number>
+  basis: string[]
+  catalysts: string[]
+  risks: string[]
+  web_sources: { title: string; url: string }[]
 }
 
 export interface RecommendationsPayload {

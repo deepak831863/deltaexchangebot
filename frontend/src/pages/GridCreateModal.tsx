@@ -12,13 +12,16 @@ import {
   Layers,
   TrendingDown,
   Rocket,
+  ExternalLink,
+  Loader2,
+  ShieldCheck,
 } from 'lucide-react'
 import { Modal } from '../components/Modal'
 import { ChartGridPreview } from '../components/ChartGridPreview'
 import { GridMechanismCard } from '../components/GridMechanismCard'
 import { StrategyManagerModal } from '../components/StrategyManagerModal'
 import { apiRequest, fmtPct, fmtPrice, fmtUsd } from '../api/client'
-import type { BotType, Candle, Market, Preset, RecommendationPick, WalletBreakdown } from '../types'
+import type { AiSmartParamsResult, BotType, Candle, Market, Preset, RecommendationPick, WalletBreakdown } from '../types'
 import { useToast } from '../context/ToastContext'
 import { useSettings } from '../context/SettingsContext'
 
@@ -152,6 +155,9 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
     active_bots: [],
   })
   const [smartLoading, setSmartLoading] = useState(false)
+  const [aiResult, setAiResult] = useState<AiSmartParamsResult | null>(null)
+  const [aiMonitorEnabled, setAiMonitorEnabled] = useState(false)
+  const [aiThesis, setAiThesis] = useState('')
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [strategyModalOpen, setStrategyModalOpen] = useState(false)
@@ -304,9 +310,21 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
       blockers.push(`Insufficient free balance (${fmtUsd(wallet.free_balance)} free; shortfall ${fmtUsd(shortfall)}).`)
     }
 
-    const eps = market.mark_price * 0.0002
-    const aboveCount = botType === 'futures_dca' ? 0 : levels.filter((p) => p > market.mark_price + eps).length
-    const belowCount = botType === 'futures_dca' ? 0 : levels.filter((p) => p < market.mark_price - eps).length
+    let aboveCount = 0
+    let belowCount = 0
+    if (botType !== 'futures_dca' && levels.length > 0 && market.mark_price > 0) {
+      let emptyIdx = 0
+      let bestDiff = Infinity
+      for (let i = 0; i < levels.length; i++) {
+        const diff = Math.abs(levels[i] - market.mark_price)
+        if (diff < bestDiff) {
+          bestDiff = diff
+          emptyIdx = i
+        }
+      }
+      belowCount = emptyIdx
+      aboveCount = Math.max(0, levels.length - 1 - emptyIdx)
+    }
     const totalSplit = Math.max(1, aboveCount + belowCount)
     const upperPct = (aboveCount / totalSplit) * 100
     const lowerPct = (belowCount / totalSplit) * 100
@@ -333,20 +351,48 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
 
   const handleSmartParams = async () => {
     setSmartLoading(true)
+    setAiResult(null)
     try {
-      const res = await apiRequest<{ lower_price: number; upper_price: number; recommended_grids: number }>(
-        `/api/markets/${encodeURIComponent(market.symbol)}/smart-params`
+      const res = await apiRequest<AiSmartParamsResult>('/api/ai/smart-params', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: market.symbol,
+          investment: numInvest > 0 ? numInvest : 250,
+          contracts_per_grid: numContracts,
+        }),
+      })
+      setAiResult(res)
+      toast.success(
+        res.engine === 'gemini_web_search'
+          ? 'AI deep web research complete — review & click Apply!'
+          : res.engine === 'gemini'
+          ? 'AI research complete — review & click Apply!'
+          : '30d quant research ready — add Gemini key for live web research'
       )
-      setLowerPrice(String(res.lower_price))
-      setUpperPrice(String(res.upper_price))
-      setGridCount(String(res.recommended_grids))
-      toast.success('Smart parameters applied')
-    } catch {
-      setLowerPrice(String(snapToTick(market.mark_price * 0.95, market.tick_size)))
-      setUpperPrice(String(snapToTick(market.mark_price * 1.05, market.tick_size)))
+    } catch (err: any) {
+      toast.error(err?.message || 'AI Smart Parameters failed')
     } finally {
       setSmartLoading(false)
     }
+  }
+
+  const handleApplyAiParams = () => {
+    if (!aiResult) return
+    const p = aiResult.params
+    setBotType(p.bot_type)
+    setDirection(p.direction)
+    setSpacingType(p.spacing_type)
+    setLowerPrice(String(p.lower_price))
+    setUpperPrice(String(p.upper_price))
+    setGridCount(String(p.grid_count))
+    setLeverage(Math.min(p.leverage, market.max_leverage))
+    setOpenInitialPosition(p.open_initial_position)
+    if (p.stop_loss != null) setStopLoss(String(p.stop_loss))
+    if (p.take_profit != null) setTakeProfit(String(p.take_profit))
+    setAiThesis(aiResult.summary)
+    setAiMonitorEnabled(true)
+    setAiResult(null)
+    toast.success('AI parameters & 30m Auto-Guard applied — review and click Create!')
   }
 
   const handleConfirmCreate = async () => {
@@ -371,6 +417,8 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
         take_profit: numTP,
         max_loss_usd: maxLossUsd ? parseFloat(maxLossUsd) : null,
         slippage_pct: numSlippage,
+        ai_monitor_enabled: aiMonitorEnabled,
+        ai_thesis: aiThesis,
         queue_if_insufficient_funds: queueIfInsufficient,
         base_order_size: parseInt(baseOrderSize, 10) || 1,
         safety_order_size: parseInt(safetyOrderSize, 10) || 1,
@@ -724,11 +772,140 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
                     <div className="flex justify-between items-center mb-1">
                       <label className="text-xs text-txt-muted">Price range (USD)</label>
                       {botType !== 'futures_moon' && (
-                        <button onClick={handleSmartParams} disabled={smartLoading} className="inline-flex items-center gap-1 text-xs font-semibold text-accent">
-                          <Sparkles className="w-3.5 h-3.5" /> {smartLoading ? 'Loading…' : 'Smart parameters'}
+                        <button
+                          type="button"
+                          onClick={handleSmartParams}
+                          disabled={smartLoading}
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-accent hover:text-accent-hover disabled:opacity-60"
+                        >
+                          {smartLoading ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              Researching 1W–1M…
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-3.5 h-3.5" />
+                              AI Smart parameters
+                            </>
+                          )}
                         </button>
                       )}
                     </div>
+                    {smartLoading && (
+                      <div className="mb-2 rounded-xl border border-accent/35 bg-accent/10 p-3 text-xs text-accent flex items-center gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        <span>Analyzing 30-day candles, news, funding &amp; live web catalysts (1 week – 1 month)…</span>
+                      </div>
+                    )}
+                    {aiResult && (
+                      <div className="mb-3 rounded-xl border border-accent/45 bg-page p-3.5 space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-accent inline-flex items-center gap-1.5">
+                            <Sparkles className="w-3.5 h-3.5" />
+                            {aiResult.engine === 'gemini_web_search'
+                              ? 'Gemini + Live Web Search'
+                              : aiResult.engine === 'gemini'
+                              ? 'Gemini AI'
+                              : 'Quant Engine (30d)'}
+                            <span className="font-num text-[10px] px-1.5 py-0.5 rounded bg-accent/15 border border-accent/30">
+                              {aiResult.confidence}% conf
+                            </span>
+                          </span>
+                          <span className="font-num text-[10px] text-txt-muted">
+                            {new Date(aiResult.generated_at).toLocaleString('en-IN', {
+                              day: '2-digit', month: 'short', year: 'numeric',
+                              hour: '2-digit', minute: '2-digit', hour12: true,
+                            })}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-txt-primary leading-relaxed">{aiResult.summary}</p>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-num text-[11px]">
+                          <div className="bg-card border border-border rounded-lg p-2">
+                            <span className="font-sans text-[10px] text-txt-muted block">Direction / Lev</span>
+                            <span className={`uppercase font-bold ${aiResult.params.direction === 'long' ? 'text-profit' : aiResult.params.direction === 'short' ? 'text-loss' : 'text-accent'}`}>
+                              {aiResult.params.direction} · {aiResult.params.leverage}x
+                            </span>
+                          </div>
+                          <div className="bg-card border border-border rounded-lg p-2">
+                            <span className="font-sans text-[10px] text-txt-muted block">Range / Grids</span>
+                            <span className="text-txt-primary">
+                              {fmtPrice(aiResult.params.lower_price, market.tick_size)}–{fmtPrice(aiResult.params.upper_price, market.tick_size)} · {aiResult.params.grid_count}
+                            </span>
+                          </div>
+                          <div className="bg-card border border-border rounded-lg p-2">
+                            <span className="font-sans text-[10px] text-txt-muted block">Instant Buy/Sell</span>
+                            <span className="text-accent font-bold">
+                              {aiResult.params.open_initial_position
+                                ? `${aiResult.launch_split.instant_margin_pct}% (~${aiResult.launch_split.contract_instant_contracts}c)`
+                                : '0% (Neutral)'}
+                            </span>
+                          </div>
+                          <div className="bg-card border border-border rounded-lg p-2">
+                            <span className="font-sans text-[10px] text-txt-muted block">SL / TP</span>
+                            <span className="text-txt-primary">
+                              <span className="text-loss">{aiResult.params.stop_loss ? fmtPrice(aiResult.params.stop_loss, market.tick_size) : '—'}</span>
+                              {' / '}
+                              <span className="text-profit">{aiResult.params.take_profit ? fmtPrice(aiResult.params.take_profit, market.tick_size) : '—'}</span>
+                            </span>
+                          </div>
+                        </div>
+                        <div className="space-y-1 text-[11px]">
+                          <span className="text-[10px] uppercase font-bold text-txt-muted block">Decision basis:</span>
+                          {aiResult.basis.map((b, i) => (
+                            <p key={i} className="text-txt-primary">• {b}</p>
+                          ))}
+                        </div>
+                        {aiResult.catalysts.length > 0 && (
+                          <div className="space-y-0.5 text-[11px]">
+                            <span className="text-[10px] uppercase font-bold text-profit block">Key 1W–1M Catalysts:</span>
+                            {aiResult.catalysts.map((c, i) => (
+                              <p key={i} className="text-txt-muted">• {c}</p>
+                            ))}
+                          </div>
+                        )}
+                        {aiResult.risks.length > 0 && (
+                          <div className="space-y-0.5 text-[11px]">
+                            <span className="text-[10px] uppercase font-bold text-loss block">Key Risks:</span>
+                            {aiResult.risks.map((r, i) => (
+                              <p key={i} className="text-txt-muted">• {r}</p>
+                            ))}
+                          </div>
+                        )}
+                        {aiResult.web_sources.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {aiResult.web_sources.map((s, i) => (
+                              <a
+                                key={i}
+                                href={s.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-card border border-border text-[10px] text-txt-muted hover:text-accent max-w-[190px] truncate"
+                              >
+                                <span className="truncate">{s.title}</span>
+                                <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                        <div className="flex gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={handleApplyAiParams}
+                            className="flex-1 h-9 rounded-lg bg-accent hover:bg-accent-hover text-white font-bold text-xs"
+                          >
+                            Apply AI Parameters
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAiResult(null)}
+                            className="h-9 px-3 rounded-lg bg-card border border-border text-xs text-txt-muted hover:text-txt-primary"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-2">
                       <input type="number" step="any" value={lowerPrice} onChange={(e) => setLowerPrice(e.target.value)} placeholder="Low" className="h-9 px-3 rounded-lg bg-input border border-border font-num text-xs text-txt-primary" />
                       <input type="number" step="any" value={upperPrice} onChange={(e) => setUpperPrice(e.target.value)} placeholder="High" className="h-9 px-3 rounded-lg bg-input border border-border font-num text-xs text-txt-primary" />
@@ -805,6 +982,35 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
                   </span>
                 </label>
               )}
+
+              {/* Stop-Loss / Take-Profit + AI Auto-Guard (30m) */}
+              {botType !== 'futures_dca' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] text-txt-muted mb-1">Stop-Loss (opt.)</label>
+                    <input type="number" step="any" value={stopLoss} onChange={(e) => setStopLoss(e.target.value)} placeholder="—" className="w-full h-9 px-2.5 rounded-lg bg-input border border-loss/35 font-num text-xs text-txt-primary" />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-txt-muted mb-1">Take-Profit (opt.)</label>
+                    <input type="number" step="any" value={takeProfit} onChange={(e) => setTakeProfit(e.target.value)} placeholder="—" className="w-full h-9 px-2.5 rounded-lg bg-input border border-profit/35 font-num text-xs text-txt-primary" />
+                  </div>
+                </div>
+              )}
+
+              <label className="flex items-start gap-2 rounded-lg border border-accent/30 bg-accent/5 p-2.5 text-[11px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aiMonitorEnabled}
+                  onChange={(e) => setAiMonitorEnabled(e.target.checked)}
+                  className="accent-accent mt-0.5"
+                />
+                <span className="text-txt-primary leading-relaxed">
+                  <strong className="text-accent inline-flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5" /> AI Auto-Guard (every 30 min)
+                  </strong>{' '}
+                  — Checks trade health &amp; major market-wide breaking news (ignores minor noise). Permitted to auto-stop &amp; close position ONLY on high-confidence (≥80%) market/sector sentiment reversal.
+                </span>
+              </label>
 
               {/* Wallet & Margin Allocation Breakdown */}
               <div className="rounded-xl bg-page border border-border p-3 space-y-1 text-xs">

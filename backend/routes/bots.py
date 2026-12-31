@@ -62,6 +62,8 @@ class CreateBotBody(BaseModel):
     max_loss_usd: float | None = Field(None, gt=0)
     slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
     orders_per_side: int = Field(0, ge=0, le=200)
+    ai_monitor_enabled: bool = False
+    ai_thesis: str = ""
     queue_if_insufficient_funds: bool = False
     # Futures DCA specific fields
     base_order_size: int = Field(1, ge=1)
@@ -629,6 +631,11 @@ async def create_bot(body: CreateBotBody):
         "auto_reserve": body.auto_reserve,
         "open_initial_position": body.open_initial_position,
         "orders_per_side": int(body.orders_per_side),
+        "ai_monitor_enabled": bool(body.ai_monitor_enabled),
+        "ai_thesis": str(body.ai_thesis or "")[:600],
+        "ai_last_check_at": None,
+        "ai_last_verdict": None,
+        "ai_monitor_history": [],
         "slippage_pct": float(body.slippage_pct),
         "total_slippage_cost": 0.0,
         "trading_fees": 0.0,
@@ -867,6 +874,47 @@ async def stop_bot(bot_id: str, body: StopBotBody):
             return await stop_live_hedged_bot(bot, close_position=body.close_position, reason="manual_stop")
         else:
             return await stop_live_bot(bot, close_position=body.close_position, reason="manual_stop")
+
+
+class AiMonitorToggleBody(BaseModel):
+    enabled: bool
+
+
+@router.post("/bots/{bot_id}/ai-monitor")
+async def toggle_bot_ai_monitor(bot_id: str, body: AiMonitorToggleBody):
+    """Enable/disable autonomous 30-minute AI Auto-Guard monitoring for a bot."""
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    await db.bots.update_one(
+        {"id": bot_id},
+        {"$set": {"ai_monitor_enabled": bool(body.enabled), "updated_at": utcnow_iso()}},
+    )
+    await record_event(
+        "info",
+        "ai_monitor_toggle",
+        f"AI Auto-Guard (30m) {'ENABLED' if body.enabled else 'DISABLED'} on {bot['symbol']}",
+        bot_id=bot_id,
+    )
+    fresh = await db.bots.find_one({"id": bot_id})
+    return _strip_id(fresh or bot)
+
+
+@router.post("/bots/{bot_id}/ai-check")
+async def run_bot_ai_check_now(bot_id: str):
+    """Run an immediate AI Auto-Guard check on a single active bot."""
+    from backend.ai_monitor import check_single_bot
+
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.get("status") not in ("running", "waiting_trigger"):
+        raise HTTPException(status_code=400, detail="Bot is not active")
+    verdict = await check_single_bot(bot)
+    fresh = await db.bots.find_one({"id": bot_id})
+    return {"verdict": verdict, "bot": _strip_id(fresh or bot)}
 
 
 @router.post("/bots/{bot_id}/pause")

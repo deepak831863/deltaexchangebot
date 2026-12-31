@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, Square, PlusCircle, RefreshCw, Pause, Play } from 'lucide-react'
+import { ArrowLeft, Square, PlusCircle, RefreshCw, Pause, Play, ShieldCheck, ExternalLink, Sparkles } from 'lucide-react'
 import type { SeriesMarker, UTCTimestamp } from 'lightweight-charts'
 import { apiRequest, fmtDuration, fmtPrice, fmtUsd } from '../api/client'
 import type { BotFill, BotSummary, Candle, GridOrder } from '../types'
@@ -23,6 +23,7 @@ export function BotDetailsPage() {
   const [error, setError] = useState('')
   const [stopOpen, setStopOpen] = useState(false)
   const [closePos, setClosePos] = useState(true)
+  const [aiChecking, setAiChecking] = useState(false)
 
   const loadDetails = useCallback(async () => {
     if (!id) return
@@ -141,6 +142,42 @@ export function BotDetailsPage() {
 
   const isRunning = ['running', 'opening_position', 'placing_grid', 'closing', 'waiting_trigger', 'paused'].includes(bot.status)
 
+  const handleToggleAiMonitor = async () => {
+    if (!bot) return
+    try {
+      const next = !bot.ai_monitor_enabled
+      await apiRequest(`/api/bots/${bot.id}/ai-monitor`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: next }),
+      })
+      toast.success(next ? 'AI Auto-Guard (30m) enabled' : 'AI Auto-Guard paused')
+      loadDetails()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed toggling AI Auto-Guard')
+    }
+  }
+
+  const handleAiCheckNow = async () => {
+    if (!bot) return
+    setAiChecking(true)
+    try {
+      const res = await apiRequest<{ verdict: { action: string; confidence: number; impact_scope: string; reason: string; auto_stopped?: boolean } }>(`/api/bots/${bot.id}/ai-check`, {
+        method: 'POST',
+      })
+      const v = res.verdict
+      if (v.auto_stopped) {
+        toast.error(`AI Auto-Guard STOPPED ${bot.symbol}: ${v.reason}`)
+      } else {
+        toast.success(`AI Check: ${v.action} (${v.confidence}%, ${v.impact_scope})`)
+      }
+      loadDetails()
+    } catch (err: any) {
+      toast.error(err?.message || 'AI check failed')
+    } finally {
+      setAiChecking(false)
+    }
+  }
+
   const handleTogglePause = async () => {
     try {
       const action = bot.status === 'paused' ? 'resume' : 'pause'
@@ -224,6 +261,96 @@ export function BotDetailsPage() {
             </>
           )}
         </div>
+      </div>
+
+      {/* AI Auto-Guard (30-Minute Monitor) Card */}
+      <div className="bg-card border border-accent/30 rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <ShieldCheck className="w-4 h-4 text-accent" />
+            <h2 className="text-sm font-bold text-txt-primary">AI Auto-Guard (30-Minute Monitor)</h2>
+            <span
+              className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded-full border ${
+                bot.ai_monitor_enabled
+                  ? 'bg-profit/15 text-profit border-profit/30'
+                  : 'bg-[#25262B] text-txt-muted border-border'
+              }`}
+            >
+              {bot.ai_monitor_enabled ? 'Active · Every 30 min' : 'Off'}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {isRunning && (
+              <>
+                <button
+                  onClick={handleToggleAiMonitor}
+                  className="px-3 py-1.5 rounded-lg bg-[#25262B] border border-border text-xs font-semibold text-txt-primary hover:border-accent/50"
+                >
+                  {bot.ai_monitor_enabled ? 'Disable Auto-Guard' : 'Enable Auto-Guard'}
+                </button>
+                <button
+                  onClick={handleAiCheckNow}
+                  disabled={aiChecking}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 text-white text-xs font-bold"
+                >
+                  <Sparkles className={`w-3.5 h-3.5 ${aiChecking ? 'animate-spin' : ''}`} />
+                  {aiChecking ? 'Checking…' : 'Check Now'}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+        <p className="text-[11px] text-txt-muted">
+          Checks trade health and high-impact market-wide news every 30 min (ignores normal minor news). Stops &amp; closes ONLY when Gemini reports <strong className="text-txt-primary">STOP_CLOSE</strong> with confidence ≥ 80% and market-wide or sector scope.
+        </p>
+        {bot.ai_last_verdict && (
+          <div className="rounded-xl bg-page border border-border p-3 space-y-1.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className={`font-bold px-2 py-0.5 rounded text-[10px] ${bot.ai_last_verdict.action === 'STOP_CLOSE' ? 'bg-loss/20 text-loss' : 'bg-profit/15 text-profit'}`}>
+                  {bot.ai_last_verdict.action}
+                </span>
+                <span className="font-num text-[11px] text-txt-muted">
+                  {bot.ai_last_verdict.confidence}% conf · scope: {bot.ai_last_verdict.impact_scope} · {bot.ai_last_verdict.key_signal}
+                </span>
+              </div>
+              <span className="font-num text-[10px] text-txt-muted">
+                {new Date(bot.ai_last_verdict.checked_at).toLocaleString('en-IN', {
+                  day: '2-digit', month: 'short', year: 'numeric',
+                  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true,
+                })}
+              </span>
+            </div>
+            <p className="text-xs text-txt-primary">{bot.ai_last_verdict.reason}</p>
+            {bot.ai_last_verdict.web_sources && bot.ai_last_verdict.web_sources.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {bot.ai_last_verdict.web_sources.map((s, i) => (
+                  <a key={i} href={s.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-card border border-border text-[10px] text-txt-muted hover:text-accent max-w-[200px] truncate">
+                    <span className="truncate">{s.title}</span>
+                    <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {bot.ai_monitor_history && bot.ai_monitor_history.length > 1 && (
+          <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+            {bot.ai_monitor_history.slice().reverse().slice(1, 8).map((h, i) => (
+              <div key={i} className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-page/60 rounded px-2.5 py-1.5 font-num">
+                <span className={h.action === 'STOP_CLOSE' ? 'text-loss font-bold' : 'text-profit font-semibold'}>
+                  {h.action} ({h.confidence}% · {h.impact_scope})
+                </span>
+                <span className="font-sans text-txt-muted truncate max-w-[420px]">{h.reason}</span>
+                <span className="text-[10px] text-txt-muted">
+                  {new Date(h.checked_at).toLocaleString('en-IN', {
+                    day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true,
+                  })}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Final Trading Report (when stopped) */}

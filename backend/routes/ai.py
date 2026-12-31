@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 
 from backend.ai_observer import DEFAULT_MODEL, _get_ai_cfg, ai_observer, test_gemini_key
 from backend.ai_recommender import generate_recommendations, get_latest_recommendations
+from backend.ai_smart_params import generate_ai_smart_params
 from backend.db import get_db, utcnow_iso
 from backend.security import decrypt_secret, encrypt_secret, get_current_user, mask_api_key
 
@@ -162,6 +163,28 @@ async def delete_alert(alert_id: str):
     db = get_db()
     await db.ai_alerts.delete_one({"id": alert_id})
     return {"ok": True}
+
+
+class AiSmartParamsBody(BaseModel):
+    symbol: str
+    investment: float = Field(100.0, gt=0)
+    contracts_per_grid: int = Field(1, ge=1)
+    extra_margin: float = Field(0.0, ge=0.0)
+
+
+@router.post("/smart-params")
+async def get_ai_smart_params(body: AiSmartParamsBody):
+    try:
+        return await generate_ai_smart_params(
+            symbol=body.symbol,
+            investment=body.investment,
+            contracts_per_grid=body.contracts_per_grid,
+            extra_margin=body.extra_margin,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI Smart Parameters error: {exc}")
 
 
 @router.get("/recommendations")

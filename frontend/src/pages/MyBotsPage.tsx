@@ -95,7 +95,7 @@ export function MyBotsPage() {
   }, [loadData])
 
   const runningBots = bots.filter((b) =>
-    ['running', 'waiting_trigger', 'waiting_funds', 'paused'].includes(b.status)
+    ['running', 'opening_position', 'placing_grid', 'closing', 'waiting_trigger', 'waiting_funds', 'paused'].includes(b.status)
   )
   const historyBots = bots.filter((b) => ['stopped', 'error'].includes(b.status))
   const shown = tab === 'running' ? runningBots : historyBots

@@ -50,6 +50,7 @@ async def _ensure_indexes(db: AsyncIOMotorDatabase) -> None:
     await db.grid_orders.create_index([("bot_id", 1), ("level_index", 1), ("status", 1)])
     await db.grid_orders.create_index("exchange_order_id")
     await db.fills.create_index([("bot_id", 1), ("timestamp", -1)])
+    await db.fills.create_index("exchange_fill_id", unique=True, sparse=True)
     await db.pnl_snapshots.create_index([("timestamp", 1)])
     await db.events.create_index([("timestamp", -1)])
     await db.ai_alerts.create_index("dedupe_hash", unique=True)

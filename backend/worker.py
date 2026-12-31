@@ -55,6 +55,7 @@ class BotWorker:
         self._ws_key: str = ""
         self._last_reconcile = 0.0
         self._last_snapshot = 0.0
+        self._did_restart_repair = False
         self.ws_status = "Live stream idle (no live bots)"
 
     def start(self) -> None:
@@ -173,7 +174,7 @@ class BotWorker:
         if not local or local.get("status") == "filled":
             return
         bot = await db.bots.find_one({"id": local["bot_id"]})
-        if not bot or bot.get("status") != "running":
+        if not bot or bot.get("status") not in ("running", "paused"):
             return
 
         now_iso = utcnow_iso()
@@ -182,11 +183,30 @@ class BotWorker:
         fee = float(trade.get("commission") or 0.0)
         side = str(trade.get("side") or local["side"]).lower()
         cv = float(bot.get("contract_value", 1.0))
+        if fill_size <= 0:
+            return
 
-        # Handle partial fills carefully
+        # Spec §10: Handle each fill ONLY ONCE (both WS and 15s REST reconcile can report it)
+        raw_fid = trade.get("id") or trade.get("fill_id") or trade.get("trade_id")
+        if raw_fid:
+            exchange_fill_id = f"delta-{raw_fid}"
+            if await db.fills.find_one({"exchange_fill_id": exchange_fill_id}, {"_id": 1}):
+                return
+        else:
+            exchange_fill_id = f"fallback-{cid}-{int(local.get('filled_size', 0)) + fill_size}-{round(fill_price, 6)}"
+            if await db.fills.find_one({"exchange_fill_id": exchange_fill_id}, {"_id": 1}):
+                return
+
+        # Partial fill delta guard: only count the newly filled quantity
         prev_filled = int(local.get("filled_size", 0))
-        new_filled = min(int(local["size"]), prev_filled + fill_size)
-        is_complete = new_filled >= int(local["size"])
+        order_total = int(local["size"])
+        if prev_filled >= order_total:
+            return
+        delta_qty = min(fill_size, order_total - prev_filled)
+        if delta_qty <= 0:
+            return
+        new_filled = prev_filled + delta_qty
+        is_complete = new_filled >= order_total
 
         await db.grid_orders.update_one(
             {"client_order_id": cid},
@@ -199,30 +219,42 @@ class BotWorker:
             },
         )
 
+        prev_entry = float(bot.get("entry_price", 0.0))
+        maker_fee = float(bot.get("maker_fee", 0.0002))
         pos_size, entry_price, delta_rpnl = apply_fill_to_position(
             int(bot.get("position_size", 0)),
-            float(bot.get("entry_price", 0.0)),
+            prev_entry,
             side,
             fill_price,
-            fill_size,
+            delta_qty,
             cv,
         )
+        trading_fees = float(bot.get("trading_fees", 0.0)) + fee
         realized_pnl = float(bot.get("realized_pnl", 0.0)) + delta_rpnl - fee
-        grid_profit = float(bot.get("grid_profit", 0.0)) + (max(0.0, delta_rpnl - fee) if delta_rpnl > 0 else 0.0)
+        grid_profit = float(bot.get("grid_profit", 0.0))
+        if delta_rpnl > 0:
+            entry_fee_est = prev_entry * delta_qty * cv * maker_fee if prev_entry > 0 else fee
+            grid_profit += delta_rpnl - fee - entry_fee_est
 
-        await db.fills.insert_one({
-            "id": uuid.uuid4().hex[:16],
-            "bot_id": bot["id"],
-            "symbol": bot["symbol"],
-            "client_order_id": cid,
-            "side": side,
-            "price": fill_price,
-            "size": fill_size,
-            "fee": round(fee, 6),
-            "realized_pnl": round(delta_rpnl, 6),
-            "level_index": int(local["level_index"]),
-            "timestamp": now_iso,
-        })
+        try:
+            await db.fills.insert_one({
+                "id": uuid.uuid4().hex[:16],
+                "exchange_fill_id": exchange_fill_id,
+                "bot_id": bot["id"],
+                "symbol": bot["symbol"],
+                "client_order_id": cid,
+                "side": side,
+                "price": fill_price,
+                "size": delta_qty,
+                "fee": round(fee, 6),
+                "realized_pnl": round(delta_rpnl, 6),
+                "level_index": int(local["level_index"]),
+                "timestamp": now_iso,
+            })
+        except Exception:
+            # Duplicate key race between WS and 15s REST reconcile — ignore cleanly!
+            return
+
         await db.bots.update_one(
             {"id": bot["id"]},
             {
@@ -231,15 +263,129 @@ class BotWorker:
                     "entry_price": round(entry_price, 6),
                     "realized_pnl": round(realized_pnl, 6),
                     "grid_profit": round(grid_profit, 6),
+                    "trading_fees": round(trading_fees, 6),
                     "fills_count": int(bot.get("fills_count", 0)) + 1,
                     "updated_at": now_iso,
                 }
             },
         )
-        fills_log.info("[LIVE] FILL %s L%d %s %d @ %s rpnl=%.5f", bot["symbol"], local["level_index"], side, fill_size, fill_price, delta_rpnl)
+        fills_log.info("[LIVE] FILL %s L%d %s %d/%d @ %s rpnl=%.5f fid=%s", bot["symbol"], local["level_index"], side, delta_qty, order_total, fill_price, delta_rpnl, exchange_fill_id)
 
-        if is_complete:
-            await self._place_live_replacement(bot, int(local["level_index"]), side, int(local["size"]))
+        # Do not place new orders while bot is paused
+        if bot.get("status") != "running":
+            return
+
+        # Spec §8: Live DCA Safety Order / Take-Profit handling
+        if bot.get("bot_type") == "futures_dca":
+            await self._handle_live_dca_order_fill(bot, local, pos_size, entry_price)
+            return
+
+        # Spec §10: For partial fills, place the opposite order ONLY for the filled delta quantity
+        await self._place_live_replacement(bot, int(local["level_index"]), side, delta_qty)
+
+    async def _handle_live_dca_order_fill(
+        self,
+        bot: dict[str, Any],
+        local: dict[str, Any],
+        pos_size: int,
+        entry_price: float,
+    ) -> None:
+        db = get_db()
+        role = str(local.get("order_role") or "")
+        pid = int(bot["product_id"])
+        tick = float(bot.get("tick_size", 0.01))
+        d = bot["direction"].lower()
+        tp_pct = float(bot.get("take_profit_pct", 1.2))
+        now_iso = utcnow_iso()
+        try:
+            client = await DeltaClient.from_settings(require_keys=True, role="primary")
+        except DeltaApiError as exc:
+            errors_log.warning("[LIVE DCA] Client error: %s", exc.message)
+            return
+
+        if role == "safety_order" and pos_size != 0 and entry_price > 0:
+            # Recalculate TP from updated average entry, cancel old TP, place new reduce-only TP
+            old_tps = await db.grid_orders.find(
+                {"bot_id": bot["id"], "order_role": "take_profit", "status": {"$in": ["open", "partial"]}}
+            ).to_list(length=50)
+            for ot in old_tps:
+                if ot.get("exchange_order_id"):
+                    try:
+                        await client.cancel_order(ot["exchange_order_id"], pid)
+                    except DeltaApiError:
+                        pass
+            await db.grid_orders.update_many(
+                {"bot_id": bot["id"], "order_role": "take_profit", "status": {"$in": ["open", "partial"]}},
+                {"$set": {"status": "cancelled", "updated_at": now_iso}},
+            )
+            exit_side = "sell" if d == "long" else "buy"
+            new_tp_px = round(
+                entry_price * (1.0 + tp_pct / 100.0) if d == "long" else max(tick, entry_price * (1.0 - tp_pct / 100.0)),
+                6,
+            )
+            tp_cid = make_dca_client_order_id(bot["id"], "TP", exit_side)
+            try:
+                res_tp = await client.place_order(
+                    product_id=pid,
+                    size=abs(pos_size),
+                    side=exit_side,
+                    order_type="limit_order",
+                    limit_price=format_price_str(new_tp_px, tick),
+                    post_only=True,
+                    reduce_only=True,
+                    client_order_id=tp_cid,
+                )
+                await db.grid_orders.insert_one({
+                    "client_order_id": tp_cid,
+                    "exchange_order_id": str(res_tp.get("id") or ""),
+                    "bot_id": bot["id"],
+                    "symbol": bot.get("exchange_symbol") or bot["symbol"],
+                    "level_index": 999,
+                    "price": new_tp_px,
+                    "side": exit_side,
+                    "size": abs(pos_size),
+                    "filled_size": 0,
+                    "reduce_only": True,
+                    "post_only": True,
+                    "order_role": "take_profit",
+                    "status": "open",
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                })
+                await db.bots.update_one(
+                    {"id": bot["id"]},
+                    {"$inc": {"safety_orders_filled": 1}, "$set": {"dca_tp_price": new_tp_px, "updated_at": now_iso}},
+                )
+                orders_log.info("[LIVE DCA] Re-centered TP %s -> %.4f qty=%d", bot["symbol"], new_tp_px, abs(pos_size))
+            except DeltaApiError as exc:
+                errors_log.warning("[LIVE DCA] Failed placing new TP on %s: %s", bot["symbol"], exc.message)
+
+        elif role == "take_profit":
+            # Cancel remaining safety orders and start a new round if repeat_cycles is True
+            left_so = await db.grid_orders.find(
+                {"bot_id": bot["id"], "order_role": "safety_order", "status": {"$in": ["open", "partial"]}}
+            ).to_list(length=100)
+            for so in left_so:
+                if so.get("exchange_order_id"):
+                    try:
+                        await client.cancel_order(so["exchange_order_id"], pid)
+                    except DeltaApiError:
+                        pass
+            await db.grid_orders.update_many(
+                {"bot_id": bot["id"], "order_role": "safety_order", "status": {"$in": ["open", "partial"]}},
+                {"$set": {"status": "cancelled", "updated_at": now_iso}},
+            )
+            await db.bots.update_one(
+                {"id": bot["id"]},
+                {"$inc": {"restart_count": 1}, "$set": {"position_size": 0, "entry_price": 0.0, "updated_at": now_iso}},
+            )
+            if bot.get("repeat_cycles", True):
+                fresh = await db.bots.find_one({"id": bot["id"]}) or bot
+                px = float(fresh.get("mark_price") or entry_price or 0.0)
+                if px > 0:
+                    await start_live_dca_bot_orders(fresh, px)
+            else:
+                await stop_live_bot(bot, close_position=False, reason="dca_take_profit_complete")
 
     async def _place_live_replacement(self, bot: dict[str, Any], filled_idx: int, filled_side: str, filled_size: int) -> None:
         paused, _ = await is_trading_paused()
@@ -429,18 +575,16 @@ class BotWorker:
                             },
                         )
                 elif cid in fills_by_cid:
-                    # Order filled while WS was down or during restart — replay once
-                    matched_fills = fills_by_cid[cid]
-                    total_qty = sum(int(float(mf.get("size") or 0)) for mf in matched_fills) or int(lo["size"])
-                    avg_px = float(matched_fills[0].get("price") or lo["price"])
-                    total_fee = sum(float(mf.get("commission") or 0.0) for mf in matched_fills)
-                    await self._handle_live_fill({
-                        "client_order_id": cid,
-                        "price": avg_px,
-                        "size": total_qty,
-                        "side": lo["side"],
-                        "commission": total_fee,
-                    })
+                    # Order filled while WS was down or during restart — replay each unique fill once!
+                    for mf in fills_by_cid[cid]:
+                        await self._handle_live_fill({
+                            "id": mf.get("id"),
+                            "client_order_id": cid,
+                            "price": float(mf.get("price") or lo["price"]),
+                            "size": int(float(mf.get("size") or lo["size"])),
+                            "side": lo["side"],
+                            "commission": float(mf.get("commission") or 0.0),
+                        })
                 else:
                     await db.grid_orders.update_one(
                         {"client_order_id": cid},
@@ -554,6 +698,91 @@ class BotWorker:
                 activated += 1
         return activated
 
+    async def repair_missing_levels_on_restart(self, live_bots: list[dict[str, Any]], prices: dict[str, float]) -> int:
+        """Spec §10: On restart, read open orders & position from Delta FIRST, then repair
+        missing levels ONLY. Never blindly re-place the whole grid again!
+        """
+        repaired = 0
+        db = get_db()
+        await self.reconcile_live_bots(live_bots, prices)
+        for bot in live_bots:
+            if bot.get("status") != "running":
+                continue
+            if bot.get("bot_type") == "futures_dca" or bot.get("direction") == "hedged":
+                continue
+            levels = bot.get("levels") or []
+            if not levels:
+                continue
+            px = prices.get(bot["symbol"], float(bot.get("mark_price") or 0.0))
+            if px <= 0:
+                continue
+            open_local = await db.grid_orders.find(
+                {"bot_id": bot["id"], "status": {"$in": ["open", "partial"]}},
+                {"level_index": 1},
+            ).to_list(length=2000)
+            occupied = {int(o["level_index"]) for o in open_local}
+            planned, _ = plan_initial_orders(
+                levels=levels,
+                mark_price=px,
+                direction=bot["direction"],
+                contracts_per_grid=int(bot["contracts_per_grid"]),
+                open_initial_position=bool(bot.get("open_initial_position", False)),
+                orders_per_side=int(bot.get("orders_per_side", 0) or 0),
+            )
+            missing = [p for p in planned if p.level_index not in occupied]
+            if not missing:
+                continue
+            try:
+                client = await DeltaClient.from_settings(require_keys=True, role="primary")
+            except DeltaApiError as exc:
+                errors_log.warning("Restart repair skipped for %s: %s", bot["symbol"], exc.message)
+                continue
+            pos_size = int(bot.get("position_size", 0))
+            pid = int(bot["product_id"])
+            tick = float(bot.get("tick_size", 0.01))
+            now_iso = utcnow_iso()
+            for p in missing:
+                if p.reduce_only and ((p.side == "sell" and pos_size <= 0) or (p.side == "buy" and pos_size >= 0)):
+                    continue
+                if not p.reduce_only and not check_max_position(pos_size, p.side, p.size, int(bot.get("max_position", 0))):
+                    continue
+                cid = make_client_order_id(bot["id"], p.level_index, p.side)
+                try:
+                    res = await client.place_order(
+                        product_id=pid,
+                        size=p.size,
+                        side=p.side,
+                        order_type="limit_order",
+                        limit_price=format_price_str(p.price, tick),
+                        post_only=True,
+                        reduce_only=p.reduce_only,
+                        client_order_id=cid,
+                    )
+                    await db.grid_orders.insert_one({
+                        "client_order_id": cid,
+                        "exchange_order_id": str(res.get("id") or ""),
+                        "bot_id": bot["id"],
+                        "symbol": bot.get("exchange_symbol") or bot["symbol"],
+                        "level_index": p.level_index,
+                        "price": p.price,
+                        "side": p.side,
+                        "size": p.size,
+                        "filled_size": 0,
+                        "reduce_only": p.reduce_only,
+                        "post_only": True,
+                        "status": "open",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    })
+                    occupied.add(p.level_index)
+                    repaired += 1
+                    orders_log.info("[RESTART REPAIR] %s L%d %s %d @ %s cid=%s", bot["symbol"], p.level_index, p.side, p.size, p.price, cid)
+                except DeltaApiError as exc:
+                    errors_log.warning("[RESTART REPAIR] %s L%d rejected: %s", bot["symbol"], p.level_index, exc.message)
+        if repaired:
+            await record_event("info", "restart_repair", f"Restart recovery repaired {repaired} missing grid order(s)")
+        return repaired
+
     async def _main_loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -602,7 +831,10 @@ class BotWorker:
                                 await tick_paper_bot(b, px)
 
                         now = time.monotonic()
-                        if live_bots and (now - self._last_reconcile) >= 15.0:
+                        if live_bots and not self._did_restart_repair:
+                            self._did_restart_repair = True
+                            await self.repair_missing_levels_on_restart(live_bots, prices)
+                        elif live_bots and (now - self._last_reconcile) >= 15.0:
                             self._last_reconcile = now
                             await self.reconcile_live_bots(live_bots, prices)
 
@@ -697,6 +929,7 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
         direction=bot["direction"],
         contracts_per_grid=int(bot["contracts_per_grid"]),
         open_initial_position=bool(bot.get("open_initial_position", False)),
+        orders_per_side=int(bot.get("orders_per_side", 0) or 0),
     )
 
     placed = 0
@@ -707,6 +940,7 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
     init_entry_px = 0.0
 
     if init_signed_qty != 0:
+        await db.bots.update_one({"id": bot["id"]}, {"$set": {"status": "opening_position", "updated_at": now_iso}})
         init_side = "buy" if init_signed_qty > 0 else "sell"
         init_qty = abs(init_signed_qty)
         cid = make_client_order_id(bot["id"], 999, init_side)
@@ -773,6 +1007,7 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
             errs.append(f"Initial position: {exc.message}")
             errors_log.warning("[LIVE] Init order rejected on %s: %s", resolved_symbol, exc.message)
 
+    await db.bots.update_one({"id": bot["id"]}, {"$set": {"status": "placing_grid", "updated_at": utcnow_iso()}})
     remaining_reduce_qty = abs(init_actual_size) if (init_signed_qty > 0 and init_actual_size > 0) or (init_signed_qty < 0 and init_actual_size < 0) else 0
     for p in planned:
         if p.reduce_only and init_signed_qty != 0:
@@ -818,6 +1053,7 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
                 errs.append(f"L{p.level_index} ({p.side} @ {p.price}): {exc.message}")
             errors_log.warning("[LIVE] Order rejected %s L%d: %s", resolved_symbol, p.level_index, exc.message)
 
+    await db.bots.update_one({"id": bot["id"]}, {"$set": {"status": "running", "updated_at": utcnow_iso()}})
     return {
         "placed": placed,
         "failed": failed,
@@ -860,6 +1096,15 @@ async def start_live_dca_bot_orders(bot: dict[str, Any], mark_price: float) -> d
     except DeltaApiError:
         pass
 
+    # Fetch fresh ticker on active execution endpoint for DCA base order
+    try:
+        ticker = await client.get_ticker(resolved_symbol)
+        t_mark = float(ticker.get("mark_price") or ticker.get("close") or 0.0)
+        if t_mark > 0:
+            mark_price = t_mark
+    except DeltaApiError:
+        pass
+
     ladder = build_dca_ladder(
         entry_price=mark_price,
         direction=d,
@@ -880,33 +1125,19 @@ async def start_live_dca_bot_orders(bot: dict[str, Any], mark_price: float) -> d
     errs: list[str] = []
     now_iso = utcnow_iso()
 
-    # 1. Base order
+    # 1. Base order (market_order so it executes immediately per Spec §8!)
     base_qty = int(ladder["base_order_size"])
     base_cid = make_dca_client_order_id(bot["id"], "B0", entry_side)
     try:
-        if slip_pct > 0 and mark_price > 0:
-            cap_px = apply_slippage_price(mark_price, entry_side, slip_pct, tick_size)
-            await client.place_order(
-                product_id=product_id,
-                size=base_qty,
-                side=entry_side,
-                order_type="limit_order",
-                limit_price=format_price_str(cap_px, tick_size),
-                post_only=False,
-                reduce_only=False,
-                client_order_id=base_cid,
-                time_in_force="ioc",
-            )
-        else:
-            await client.place_order(
-                product_id=product_id,
-                size=base_qty,
-                side=entry_side,
-                order_type="market_order",
-                post_only=False,
-                reduce_only=False,
-                client_order_id=base_cid,
-            )
+        await client.place_order(
+            product_id=product_id,
+            size=base_qty,
+            side=entry_side,
+            order_type="market_order",
+            post_only=False,
+            reduce_only=False,
+            client_order_id=base_cid,
+        )
         placed += 1
         orders_log.info("[LIVE DCA] BASE %s %s %d cid=%s", resolved_symbol, entry_side, base_qty, base_cid)
     except DeltaApiError as exc:
@@ -1184,6 +1415,7 @@ async def stop_live_bot(bot: dict[str, Any], close_position: bool, reason: str =
     position_closed = not close_position
     remaining_position: int | None = 0 if not close_position else None
     all_errors: list[str] = []
+    await db.bots.update_one({"id": bot["id"]}, {"$set": {"status": "closing", "updated_at": now_iso}})
 
     try:
         client = await DeltaClient.from_settings(require_keys=True)

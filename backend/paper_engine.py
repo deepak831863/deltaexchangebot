@@ -34,18 +34,21 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
     tick_size = float(bot.get("tick_size", 0.01))
     total_slippage_cost = float(bot.get("total_slippage_cost", 0.0))
 
+    pos_size = int(bot.get("position_size", 0))
+    entry_price = float(bot.get("entry_price", 0.0))
+    realized_pnl = float(bot.get("realized_pnl", 0.0))
+    trading_fees = float(bot.get("trading_fees", 0.0))
+    fills_count = int(bot.get("fills_count", 0))
+    orders_per_side = int(bot.get("orders_per_side", 0) or 0)
+
     planned, init_signed_qty = plan_initial_orders(
         levels=levels,
         mark_price=mark_price,
         direction=direction,
         contracts_per_grid=cpg,
         open_initial_position=open_init,
+        orders_per_side=orders_per_side,
     )
-
-    pos_size = int(bot.get("position_size", 0))
-    entry_price = float(bot.get("entry_price", 0.0))
-    realized_pnl = float(bot.get("realized_pnl", 0.0))
-    fills_count = int(bot.get("fills_count", 0))
 
     # Avoid duplicating orders on restart
     existing_open = await db.grid_orders.find(
@@ -62,6 +65,7 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
         slip_cost = calculate_slippage_cost(mark_price, exec_price, init_side, init_qty, cv)
         total_slippage_cost += slip_cost
         fee = exec_price * init_qty * cv * maker_fee
+        trading_fees += fee
         pos_size, entry_price, delta_rpnl = apply_fill_to_position(
             pos_size, entry_price, init_side, exec_price, init_qty, cv
         )
@@ -70,6 +74,7 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
         cid = make_client_order_id(bot_id, 999, init_side)
         await db.fills.insert_one({
             "id": uuid.uuid4().hex[:16],
+            "exchange_fill_id": f"paper-{cid}",
             "bot_id": bot_id,
             "symbol": symbol,
             "client_order_id": cid,
@@ -114,10 +119,14 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
         created_orders.append(doc)
         orders_log.info("[PAPER] OPEN %s L%d %s %d @ %s cid=%s", symbol, p.level_index, p.side, p.size, p.price, cid)
 
+    extra_m = float(bot.get("extra_margin", 0.0))
+    lev = max(1, int(bot["leverage"]))
+    pos_units = abs(pos_size) * cv
+    margin_used = (abs(pos_size) * entry_price * cv / float(lev)) if pos_size != 0 and entry_price > 0 else 0.0
     liq = (
-        estimate_liquidation_price(entry_price, int(bot["leverage"]), direction, float(bot.get("maintenance_margin", 0.5)))
+        estimate_liquidation_price(entry_price, lev, direction, float(bot.get("maintenance_margin", 0.5)), extra_margin=extra_m, position_notional_qty=pos_units)
         if pos_size != 0 and entry_price > 0
-        else estimate_liquidation_price(mark_price, int(bot["leverage"]), direction, float(bot.get("maintenance_margin", 0.5)))
+        else estimate_liquidation_price(mark_price, lev, direction, float(bot.get("maintenance_margin", 0.5)), extra_margin=extra_m)
     )
     upnl = compute_unrealized_pnl(pos_size, entry_price, mark_price, cv)
     total_pnl = realized_pnl + upnl
@@ -129,6 +138,8 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
                 "position_size": pos_size,
                 "entry_price": entry_price,
                 "realized_pnl": round(realized_pnl, 6),
+                "trading_fees": round(trading_fees, 6),
+                "margin_used": round(margin_used, 6),
                 "unrealized_pnl": round(upnl, 6),
                 "total_pnl": round(total_pnl, 6),
                 "total_slippage_cost": round(total_slippage_cost, 6),
@@ -181,6 +192,7 @@ async def close_paper_position(bot: dict[str, Any], mark_price: float, reason: s
     })
 
     new_realized = float(bot.get("realized_pnl", 0.0)) + net_rpnl
+    new_fees = float(bot.get("trading_fees", 0.0)) + fee
     new_slip = float(bot.get("total_slippage_cost", 0.0)) + slip_cost
     await db.bots.update_one(
         {"id": bot["id"]},
@@ -188,8 +200,10 @@ async def close_paper_position(bot: dict[str, Any], mark_price: float, reason: s
             "$set": {
                 "position_size": 0,
                 "entry_price": 0.0,
+                "margin_used": 0.0,
                 "unrealized_pnl": 0.0,
                 "realized_pnl": round(new_realized, 6),
+                "trading_fees": round(new_fees, 6),
                 "total_pnl": round(new_realized, 6),
                 "total_slippage_cost": round(new_slip, 6),
                 "fills_count": int(bot.get("fills_count", 0)) + 1,
@@ -287,6 +301,7 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
     entry_price = float(bot.get("entry_price", 0.0))
     realized_pnl = float(bot.get("realized_pnl", 0.0))
     grid_profit = float(bot.get("grid_profit", 0.0))
+    trading_fees = float(bot.get("trading_fees", 0.0))
     fills_count = int(bot.get("fills_count", 0))
     occupied = {int(o["level_index"]) for o in open_orders}
 
@@ -317,12 +332,16 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
         slip_cost = calculate_slippage_cost(o_price, exec_price, side, remaining, cv)
         total_slippage_cost += slip_cost
         fee = exec_price * remaining * cv * maker_fee
+        trading_fees += fee
+        prev_entry = entry_price
         pos_size, entry_price, delta_rpnl = apply_fill_to_position(
             pos_size, entry_price, side, exec_price, remaining, cv
         )
         realized_pnl += delta_rpnl - fee
         if delta_rpnl > 0:
-            grid_profit += delta_rpnl - fee
+            # Spec §4: profit of one completed pair = q * (sell - buy) - BOTH fees
+            entry_fee_est = prev_entry * remaining * cv * maker_fee if prev_entry > 0 else fee
+            grid_profit += delta_rpnl - fee - entry_fee_est
         fills_count += 1
         any_fill = True
 
@@ -394,10 +413,14 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
 
     upnl = compute_unrealized_pnl(pos_size, entry_price, mark_price, cv)
     total_pnl = realized_pnl + upnl
+    lev = max(1, int(bot["leverage"]))
+    extra_m = float(bot.get("extra_margin", 0.0))
+    pos_units = abs(pos_size) * cv
+    margin_used = (abs(pos_size) * entry_price * cv / float(lev)) if pos_size != 0 and entry_price > 0 else 0.0
     liq = (
-        estimate_liquidation_price(entry_price, int(bot["leverage"]), bot["direction"], float(bot.get("maintenance_margin", 0.5)))
+        estimate_liquidation_price(entry_price, lev, bot["direction"], float(bot.get("maintenance_margin", 0.5)), extra_margin=extra_m, position_notional_qty=pos_units)
         if pos_size != 0 and entry_price > 0
-        else estimate_liquidation_price(mark_price, int(bot["leverage"]), bot["direction"], float(bot.get("maintenance_margin", 0.5)))
+        else estimate_liquidation_price(mark_price, lev, bot["direction"], float(bot.get("maintenance_margin", 0.5)), extra_margin=extra_m)
     )
 
     await db.bots.update_one(
@@ -408,6 +431,8 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
                 "entry_price": round(entry_price, 6),
                 "realized_pnl": round(realized_pnl, 6),
                 "grid_profit": round(grid_profit, 6),
+                "trading_fees": round(trading_fees, 6),
+                "margin_used": round(margin_used, 6),
                 "unrealized_pnl": round(upnl, 6),
                 "total_pnl": round(total_pnl, 6),
                 "total_slippage_cost": round(total_slippage_cost, 6),

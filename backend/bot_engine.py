@@ -21,65 +21,72 @@ def plan_initial_orders(
     direction: Direction,
     contracts_per_grid: int,
     open_initial_position: bool = False,
+    orders_per_side: int = 0,
 ) -> tuple[list[PlannedOrder], int]:
-    """Plan initial grid orders and optional initial market position size.
+    """Plan initial grid orders and optional initial market position size (Spec §2 & §3).
 
-    Returns (orders, initial_market_qty_signed) where positive = buy, negative = sell.
-    Rules:
-    - Long: post-only buys below price. If open_initial_position is True,
-      buy contracts for profit-side levels (above price) and place reduce-only sells there.
-    - Short: post-only sells above price. If open_initial_position is True,
-      sell contracts for profit-side levels (below price) and place reduce-only buys there.
-    - Neutral: buys below price, sells above price (no initial position needed).
+    - Keeps the level NEAREST to mark_price empty, so there are exactly N live orders:
+      buys strictly below that empty level index, sells strictly above it.
+    - Long:  instant buy q * len(sell_levels), post-only buys below, reduce-only sells above.
+    - Short: instant sell q * len(buy_levels), post-only sells above, reduce-only buys below.
+    - Neutral: NO initial position, buys below, sells above.
+    - Optional `orders_per_side > 0`: cap initial placed orders to nearest K per side
+      (while `initial_signed_qty` still covers the intended profit side or capped side).
     - Never place two orders on the same level.
     """
     if not levels or mark_price <= 0 or contracts_per_grid <= 0:
         return [], 0
 
+    # Keep the level nearest to current price empty (matches Excel ROUND((P-L)/gap, 0))
+    empty_idx = min(range(len(levels)), key=lambda i: (abs(levels[i] - mark_price), i))
+    below_indices = list(range(0, empty_idx))
+    above_indices = list(range(empty_idx + 1, len(levels)))
+
+    if orders_per_side and orders_per_side > 0:
+        # Nearest K levels on each side
+        placed_below = below_indices[-orders_per_side:]
+        placed_above = above_indices[:orders_per_side]
+    else:
+        placed_below = below_indices
+        placed_above = above_indices
+
     orders: list[PlannedOrder] = []
     used_levels: set[int] = set()
     initial_signed_qty = 0
-
-    # Small tolerance around mark price to avoid immediate post-only crossing
-    eps = mark_price * 0.0002
     d = direction.lower()
 
     if d == "long":
-        above_indices = [i for i, p in enumerate(levels) if p > mark_price + eps]
-        below_indices = [i for i, p in enumerate(levels) if p < mark_price - eps]
-
-        for idx in below_indices:
+        for idx in placed_below:
             orders.append(PlannedOrder(idx, "buy", levels[idx], contracts_per_grid, reduce_only=False, post_only=True))
             used_levels.add(idx)
 
         if open_initial_position and above_indices:
             initial_signed_qty = len(above_indices) * contracts_per_grid
-            for idx in above_indices:
+            for idx in placed_above:
                 if idx not in used_levels:
                     orders.append(PlannedOrder(idx, "sell", levels[idx], contracts_per_grid, reduce_only=True, post_only=True))
                     used_levels.add(idx)
 
     elif d == "short":
-        above_indices = [i for i, p in enumerate(levels) if p > mark_price + eps]
-        below_indices = [i for i, p in enumerate(levels) if p < mark_price - eps]
-
-        for idx in above_indices:
+        for idx in placed_above:
             orders.append(PlannedOrder(idx, "sell", levels[idx], contracts_per_grid, reduce_only=False, post_only=True))
             used_levels.add(idx)
 
         if open_initial_position and below_indices:
             initial_signed_qty = -len(below_indices) * contracts_per_grid
-            for idx in below_indices:
+            for idx in placed_below:
                 if idx not in used_levels:
                     orders.append(PlannedOrder(idx, "buy", levels[idx], contracts_per_grid, reduce_only=True, post_only=True))
                     used_levels.add(idx)
 
     else:  # neutral
-        for idx, price in enumerate(levels):
-            if price < mark_price - eps:
-                orders.append(PlannedOrder(idx, "buy", price, contracts_per_grid, reduce_only=False, post_only=True))
-            elif price > mark_price + eps:
-                orders.append(PlannedOrder(idx, "sell", price, contracts_per_grid, reduce_only=False, post_only=True))
+        for idx in placed_below:
+            orders.append(PlannedOrder(idx, "buy", levels[idx], contracts_per_grid, reduce_only=False, post_only=True))
+            used_levels.add(idx)
+        for idx in placed_above:
+            if idx not in used_levels:
+                orders.append(PlannedOrder(idx, "sell", levels[idx], contracts_per_grid, reduce_only=False, post_only=True))
+                used_levels.add(idx)
 
     return orders, initial_signed_qty
 

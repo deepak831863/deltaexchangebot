@@ -13,6 +13,7 @@ from backend.grid_math import (
     calculate_full_range_cost,
     calculate_required_margin,
     estimate_liquidation_price,
+    estimate_pionex_grid_launch,
     linspace_levels,
     snap_price,
     validate_grid_config,
@@ -60,6 +61,7 @@ class CreateBotBody(BaseModel):
     max_position: int | None = Field(None, ge=1)
     max_loss_usd: float | None = Field(None, gt=0)
     slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
+    orders_per_side: int = Field(0, ge=0, le=200)
     queue_if_insufficient_funds: bool = False
     # Futures DCA specific fields
     base_order_size: int = Field(1, ge=1)
@@ -121,6 +123,7 @@ class SavePresetBody(BaseModel):
     leverage: int = Field(2, ge=1)
     margin_mode: str = Field("isolated", pattern="^(isolated|cross)$")
     open_initial_position: bool = False
+    orders_per_side: int = Field(0, ge=0, le=200)
     slippage_pct: float = Field(0.05, ge=0.0, le=5.0)
     trigger_price: float | None = Field(None, gt=0)
     stop_loss: float | None = Field(None, gt=0)
@@ -130,6 +133,85 @@ class SavePresetBody(BaseModel):
 @router.get("/bot-types")
 async def get_bot_types():
     return {"bot_types": BOT_TYPES}
+
+
+class CheckParamsBody(BaseModel):
+    symbol: str
+    direction: str = Field("long", pattern="^(long|short|neutral|hedged)$")
+    lower_price: float = Field(..., gt=0)
+    upper_price: float = Field(..., gt=0)
+    grid_count: int = Field(10, ge=2, le=1000)
+    contracts_per_grid: int = Field(1, ge=1)
+    investment: float = Field(..., gt=0)
+    leverage: int = Field(2, ge=1)
+    spacing_type: str = Field("arithmetic", pattern="^(arithmetic|geometric)$")
+    extra_margin: float = Field(0.0, ge=0.0)
+
+
+@router.post("/bots/check-params")
+async def check_bot_params(body: CheckParamsBody):
+    """Validate grid parameters and return exact Pionex-style launch estimates without creating a bot (Spec §3 & §10)."""
+    market = await market_service.get_market(body.symbol)
+    if not market:
+        raise HTTPException(status_code=404, detail=f"Market '{body.symbol}' not found")
+    mp = float(market["mark_price"] or 0.0)
+    tick = float(market["tick_size"])
+    cv = float(market["contract_value"])
+    maker_fee = float(market["maker_fee"])
+    mm = float(market.get("maintenance_margin", 0.5))
+    available = await get_available_balance()
+
+    est = estimate_pionex_grid_launch(
+        lower_price=body.lower_price,
+        upper_price=body.upper_price,
+        grid_count=body.grid_count,
+        mark_price=mp if mp > 0 else (body.lower_price + body.upper_price) / 2.0,
+        investment=body.investment,
+        leverage=body.leverage,
+        direction=body.direction,
+        spacing_type=body.spacing_type,
+        contract_value=cv,
+        contracts_per_grid=body.contracts_per_grid,
+        tick_size=tick,
+        maker_fee=maker_fee,
+        maintenance_margin_pct=mm,
+        extra_margin=body.extra_margin,
+    )
+    check = validate_grid_config(
+        lower_price=body.lower_price,
+        upper_price=body.upper_price,
+        grid_count=body.grid_count,
+        contracts_per_grid=body.contracts_per_grid,
+        leverage=body.leverage,
+        max_leverage=int(market["max_leverage"]),
+        investment=body.investment,
+        available_balance=available,
+        tick_size=tick,
+        contract_value=cv,
+        min_size=int(market.get("min_size", 1)),
+        direction=body.direction,
+        spacing_type=body.spacing_type,
+        allow_queue_insufficient=True,
+        maker_fee=maker_fee,
+        mark_price=mp,
+        maintenance_margin_pct=mm,
+        extra_margin=body.extra_margin,
+        enforce_spec_guards=True,
+    )
+    est.pop("levels", None)
+    return {
+        "symbol": market["symbol"],
+        "mark_price": mp,
+        "maker_fee": maker_fee,
+        "taker_fee": float(market["taker_fee"]),
+        "contract_value": cv,
+        "valid": check["valid"],
+        "errors": check["errors"],
+        "min_required_margin": check["min_margin"],
+        "full_range_notional": check["full_range_notional"],
+        "available_balance": available,
+        "estimate": est,
+    }
 
 
 @router.get("/bots/cross-margin-pool")
@@ -215,6 +297,7 @@ async def create_preset(body: SavePresetBody):
         "leverage": body.leverage,
         "margin_mode": body.margin_mode,
         "open_initial_position": body.open_initial_position,
+        "orders_per_side": int(body.orders_per_side),
         "slippage_pct": float(body.slippage_pct),
         "trigger_price": body.trigger_price,
         "stop_loss": body.stop_loss,
@@ -249,6 +332,7 @@ async def update_preset(preset_id: str, body: SavePresetBody):
         "leverage": body.leverage,
         "margin_mode": body.margin_mode,
         "open_initial_position": body.open_initial_position,
+        "orders_per_side": int(body.orders_per_side),
         "slippage_pct": float(body.slippage_pct),
         "trigger_price": body.trigger_price,
         "stop_loss": body.stop_loss,
@@ -487,6 +571,14 @@ async def create_bot(body: CreateBotBody):
         direction=direction,
         spacing_type=spacing_type,
         allow_queue_insufficient=body.queue_if_insufficient_funds,
+        maker_fee=float(market["maker_fee"]),
+        mark_price=mark_price,
+        maintenance_margin_pct=float(market.get("maintenance_margin", 0.5)),
+        extra_margin=max(0.0, body.investment - calculate_required_margin(
+            linspace_levels(lower_price, upper_price, grid_count, tick, spacing_type=spacing_type),
+            body.contracts_per_grid, cv, max(1, leverage), direction=direction,
+        )) if lower_price > 0 and upper_price > lower_price and 2 <= grid_count <= 1000 else 0.0,
+        enforce_spec_guards=True,
     )
     if not check["valid"]:
         raise HTTPException(status_code=400, detail=" ".join(check["errors"]))
@@ -536,6 +628,7 @@ async def create_bot(body: CreateBotBody):
         "margin_mode": margin_mode,
         "auto_reserve": body.auto_reserve,
         "open_initial_position": body.open_initial_position,
+        "orders_per_side": int(body.orders_per_side),
         "slippage_pct": float(body.slippage_pct),
         "total_slippage_cost": 0.0,
         "trading_fees": 0.0,
@@ -776,6 +869,44 @@ async def stop_bot(bot_id: str, body: StopBotBody):
             return await stop_live_bot(bot, close_position=body.close_position, reason="manual_stop")
 
 
+@router.post("/bots/{bot_id}/pause")
+async def pause_bot(bot_id: str):
+    """Pause order refills while keeping existing position & open orders (Spec §9 & §10)."""
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.get("status") != "running":
+        raise HTTPException(status_code=400, detail=f"Only running bots can be paused (current: {bot.get('status')})")
+    now_iso = utcnow_iso()
+    await db.bots.update_one(
+        {"id": bot_id},
+        {"$set": {"status": "paused", "status_reason": "Paused by user", "updated_at": now_iso}},
+    )
+    await record_event("info", "bot_paused", f"Bot {bot['symbol']} paused", bot_id=bot_id)
+    fresh = await db.bots.find_one({"id": bot_id})
+    return _strip_id(fresh or bot)
+
+
+@router.post("/bots/{bot_id}/resume")
+async def resume_bot(bot_id: str):
+    """Resume a paused bot (Spec §9 & §10)."""
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.get("status") != "paused":
+        raise HTTPException(status_code=400, detail=f"Only paused bots can be resumed (current: {bot.get('status')})")
+    now_iso = utcnow_iso()
+    await db.bots.update_one(
+        {"id": bot_id},
+        {"$set": {"status": "running", "status_reason": "", "updated_at": now_iso}},
+    )
+    await record_event("info", "bot_resumed", f"Bot {bot['symbol']} resumed", bot_id=bot_id)
+    fresh = await db.bots.find_one({"id": bot_id})
+    return _strip_id(fresh or bot)
+
+
 @router.post("/bots/{bot_id}/add-margin")
 async def add_margin(bot_id: str, body: AddMarginBody):
     db = get_db()
@@ -792,6 +923,22 @@ async def add_margin(bot_id: str, body: AddMarginBody):
             detail=f"Insufficient balance (${available:.2f} available, requested ${body.amount:.2f})",
         )
 
+    new_extra = float(bot.get("extra_margin", 0.0)) + body.amount
+    pos_size = int(bot.get("position_size", 0))
+    cv = float(bot.get("contract_value", 1.0))
+    ref_px = float(bot.get("entry_price") or bot.get("mark_price") or 0.0)
+    new_liq = estimate_liquidation_price(
+        ref_px,
+        int(bot.get("leverage", 2)),
+        "long" if bot.get("direction") == "hedged" else bot.get("direction", "long"),
+        float(bot.get("maintenance_margin", 0.5)),
+        extra_margin=new_extra,
+        position_notional_qty=abs(pos_size) * cv if pos_size != 0 else 0.0,
+    )
+    patch: dict[str, Any] = {"updated_at": utcnow_iso()}
+    if new_liq is not None:
+        patch["liquidation_price"] = round(new_liq, 6)
+
     await db.bots.update_one(
         {"id": bot_id},
         {
@@ -800,7 +947,7 @@ async def add_margin(bot_id: str, body: AddMarginBody):
                 "actual_investment": body.amount,
                 "reserved_margin": body.amount,
             },
-            "$set": {"updated_at": utcnow_iso()},
+            "$set": patch,
         },
     )
     await record_event("info", "margin_added", f"Added ${body.amount:.2f} margin to {bot['symbol']}", bot_id=bot_id)

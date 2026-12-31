@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, Square, PlusCircle, RefreshCw } from 'lucide-react'
+import { ArrowLeft, Square, PlusCircle, RefreshCw, Pause, Play } from 'lucide-react'
 import type { SeriesMarker, UTCTimestamp } from 'lightweight-charts'
 import { apiRequest, fmtDuration, fmtPrice, fmtUsd } from '../api/client'
 import type { BotFill, BotSummary, Candle, GridOrder } from '../types'
@@ -139,7 +139,18 @@ export function BotDetailsPage() {
     )
   }
 
-  const isRunning = ['running', 'waiting_trigger', 'paused'].includes(bot.status)
+  const isRunning = ['running', 'opening_position', 'placing_grid', 'closing', 'waiting_trigger', 'paused'].includes(bot.status)
+
+  const handleTogglePause = async () => {
+    try {
+      const action = bot.status === 'paused' ? 'resume' : 'pause'
+      await apiRequest(`/api/bots/${bot.id}/${action}`, { method: 'POST' })
+      toast.success(action === 'pause' ? `Paused ${bot.symbol}` : `Resumed ${bot.symbol}`)
+      loadDetails()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to update bot state')
+    }
+  }
 
   return (
     <main className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-8 pb-4 w-full space-y-6">
@@ -182,6 +193,22 @@ export function BotDetailsPage() {
           </button>
           {isRunning && (
             <>
+              {(bot.status === 'running' || bot.status === 'paused') && (
+                <button
+                  onClick={handleTogglePause}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-card border border-border text-xs font-semibold text-txt-primary hover:bg-[#1E1F24]"
+                >
+                  {bot.status === 'paused' ? (
+                    <>
+                      <Play className="w-3.5 h-3.5 text-profit" /> Resume
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3.5 h-3.5 text-accent" /> Pause
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 onClick={handleAddMargin}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-card border border-border text-xs font-semibold text-txt-primary hover:bg-[#1E1F24]"

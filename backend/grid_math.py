@@ -105,15 +105,143 @@ def estimate_liquidation_price(
     leverage: int,
     direction: str,
     maintenance_margin_pct: float = 0.5,
+    extra_margin: float = 0.0,
+    position_notional_qty: float = 0.0,
 ) -> float | None:
+    """Isolated liquidation estimate (spec §6).
+
+    Rough isolated formula:
+      - Long:  (entry - margin / quantity) / (1 - mm)
+      - Short: (entry + margin / quantity) / (1 + mm)
+    Where margin = (entry * qty / leverage) + extra_margin (dynamic/reserved margin).
+    """
     if entry_price <= 0 or leverage < 1:
         return None
     mm = max(0.0, maintenance_margin_pct) / 100.0
     d = direction.lower()
+    if position_notional_qty > 0 and extra_margin > 0:
+        margin = (entry_price * position_notional_qty) / float(leverage) + float(extra_margin)
+        margin_per_unit = margin / float(position_notional_qty)
+    else:
+        margin_per_unit = entry_price / float(leverage)
+
     if d == "short":
-        return entry_price * (1.0 + (1.0 / leverage) - mm)
+        denom = 1.0 + mm
+        return (entry_price + margin_per_unit) / denom
     # For long & neutral show conservative downside liquidation
-    return max(0.0, entry_price * (1.0 - (1.0 / leverage) + mm))
+    denom = max(0.01, 1.0 - mm)
+    return max(0.0, (entry_price - margin_per_unit) / denom)
+
+
+def nearest_level_index(levels: list[float], mark_price: float) -> int:
+    """Return index of the grid level nearest to mark_price (kept empty per spec §2).
+
+    Matches Excel: MIN(N, MAX(0, ROUND((P - L) / gap, 0))) for arithmetic grids
+    and closest level for geometric grids.
+    """
+    if not levels:
+        return 0
+    return min(range(len(levels)), key=lambda i: (abs(levels[i] - mark_price), i))
+
+
+def estimate_pionex_grid_launch(
+    lower_price: float,
+    upper_price: float,
+    grid_count: int,
+    mark_price: float,
+    investment: float,
+    leverage: int,
+    direction: str = "long",
+    spacing_type: str = "arithmetic",
+    contract_value: float = 1.0,
+    contracts_per_grid: int = 1,
+    tick_size: float = 0.01,
+    maker_fee: float = 0.0002,
+    maintenance_margin_pct: float = 0.5,
+    extra_margin: float = 0.0,
+) -> dict[str, Any]:
+    """Compute exact launch split matching the attached Excel Calculator & Spec §2–§6.
+
+    Returns both:
+      - proportional investment split (`estimate_margin_used`, `estimate_position_notional`, `estimate_coin_qty`)
+      - fixed contract-per-grid split (`contract_instant_notional`, `contract_instant_margin`, `contract_instant_qty`)
+      - pair net profit after BOTH maker fees & liquidation-in-range safety flag.
+    """
+    levels = linspace_levels(lower_price, upper_price, grid_count, tick_size, spacing_type=spacing_type)
+    empty_idx = nearest_level_index(levels, mark_price)
+    buy_levels = levels[:empty_idx]
+    sell_levels = levels[empty_idx + 1:]
+    b = len(buy_levels)
+    a = len(sell_levels)
+    sum_buys = sum(buy_levels)
+    sum_sells = sum(sell_levels)
+    cv = contract_value if contract_value > 0 else 1.0
+    lev = max(1, int(leverage))
+    d = direction.lower()
+
+    # Spec §3 proportional investment formulas (exact match to Calculator sheet)
+    if d == "long" and (a * mark_price + sum_buys) > 0:
+        est_margin = (investment * a * mark_price) / (a * mark_price + sum_buys)
+        est_position = est_margin * lev
+        est_coin_qty = est_position / mark_price if mark_price > 0 else 0.0
+    elif d == "short" and (b * mark_price + sum_sells) > 0:
+        est_margin = (investment * b * mark_price) / (b * mark_price + sum_sells)
+        est_position = est_margin * lev
+        est_coin_qty = est_position / mark_price if mark_price > 0 else 0.0
+    else:
+        est_margin = 0.0
+        est_position = 0.0
+        est_coin_qty = 0.0
+
+    # Spec §3 fixed contract-per-grid (1 contract/grid project rule)
+    init_levels_count = a if d == "long" else (b if d == "short" else 0)
+    contract_instant_qty = init_levels_count * max(1, int(contracts_per_grid))
+    contract_instant_notional = contract_instant_qty * cv * mark_price
+    contract_instant_margin = contract_instant_notional / float(lev)
+
+    # Profit of one completed pair after BOTH maker fees (spec §4)
+    min_pair_profit_pct = 0.0
+    if len(levels) >= 2:
+        pair_pcts = [
+            ((levels[i + 1] - levels[i]) - (levels[i + 1] + levels[i]) * maker_fee) / max(1e-12, levels[i]) * 100.0
+            for i in range(len(levels) - 1)
+        ]
+        min_pair_profit_pct = min(pair_pcts)
+
+    qty_units = contract_instant_qty * cv
+    liq_price = estimate_liquidation_price(
+        mark_price,
+        lev,
+        "long" if d == "hedged" else d,
+        maintenance_margin_pct=maintenance_margin_pct,
+        extra_margin=extra_margin,
+        position_notional_qty=qty_units if qty_units > 0 else 0.0,
+    )
+    liq_in_range = bool(
+        liq_price is not None
+        and d in ("long", "short")
+        and lower_price <= liq_price <= upper_price
+    )
+
+    return {
+        "levels": levels,
+        "price_gap": round((upper_price - lower_price) / grid_count, 8) if spacing_type == "arithmetic" else None,
+        "empty_level_index": empty_idx,
+        "empty_level": levels[empty_idx],
+        "buys_below": b,
+        "sells_above": a,
+        "sum_buy_prices": round(sum_buys, 6),
+        "sum_sell_prices": round(sum_sells, 6),
+        "estimate_margin_used": round(est_margin, 2),
+        "estimate_position_notional": round(est_position, 2),
+        "estimate_coin_qty": round(est_coin_qty, 6),
+        "contract_instant_contracts": contract_instant_qty,
+        "contract_instant_notional": round(contract_instant_notional, 4),
+        "contract_instant_margin": round(contract_instant_margin, 4),
+        "min_pair_profit_pct": round(min_pair_profit_pct, 4),
+        "liquidation_price": round(liq_price, 6) if liq_price is not None else None,
+        "liquidation_in_range": liq_in_range,
+    }
 
 
 def make_client_order_id(bot_id: str, level_index: int, side: str) -> str:
@@ -211,6 +339,11 @@ def validate_grid_config(
     direction: str = "long",
     spacing_type: str = "arithmetic",
     allow_queue_insufficient: bool = False,
+    maker_fee: float = 0.0,
+    mark_price: float = 0.0,
+    maintenance_margin_pct: float = 0.5,
+    extra_margin: float = 0.0,
+    enforce_spec_guards: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
     if lower_price <= 0 or upper_price <= lower_price:
@@ -227,6 +360,9 @@ def validate_grid_config(
     full_notional = 0.0
     shortfall = 0.0
     insufficient_funds = False
+    min_pair_profit_pct: float | None = None
+    liq_price: float | None = None
+    liq_in_range = False
     if lower_price > 0 and upper_price > lower_price and 2 <= grid_count <= 1000:
         levels = linspace_levels(lower_price, upper_price, grid_count, tick_size, spacing_type=spacing_type)
         cost = calculate_full_range_cost(levels, contracts_per_grid, contract_value, max(1, leverage), direction=direction)
@@ -235,6 +371,36 @@ def validate_grid_config(
         if investment < min_margin:
             errors.append(
                 f"Investment (${investment:.2f}) is below minimum required margin (${min_margin:.2f})."
+            )
+        # Spec §10: Reject grid if profit per pair after BOTH maker fees is <= 0
+        if len(levels) >= 2:
+            pair_pcts = [
+                ((levels[i + 1] - levels[i]) - (levels[i + 1] + levels[i]) * maker_fee) / max(1e-12, levels[i]) * 100.0
+                for i in range(len(levels) - 1)
+            ]
+            min_pair_profit_pct = round(min(pair_pcts), 4)
+            if enforce_spec_guards and maker_fee > 0 and min_pair_profit_pct <= 0:
+                errors.append(
+                    f"Grid profit per pair after fees is {min_pair_profit_pct:.4f}% (<= 0). Reduce grid count or widen the price range."
+                )
+        # Spec §10: Reject setup if estimated liquidation price is inside grid range [L, U]
+        ref_px = mark_price if mark_price > 0 else (lower_price + upper_price) / 2.0
+        d = direction.lower()
+        liq_price = estimate_liquidation_price(
+            ref_px,
+            max(1, leverage),
+            "long" if d == "hedged" else d,
+            maintenance_margin_pct=maintenance_margin_pct,
+            extra_margin=extra_margin,
+        )
+        liq_in_range = bool(
+            liq_price is not None
+            and d in ("long", "short")
+            and lower_price <= liq_price <= upper_price
+        )
+        if enforce_spec_guards and liq_in_range:
+            errors.append(
+                f"Estimated liquidation price (${liq_price:,.4f}) is inside the grid range [${lower_price:,.4f} – ${upper_price:,.4f}]. Lower leverage, add extra margin, or narrow the range."
             )
     if min_margin > available_balance or investment > available_balance:
         required = max(min_margin, investment)
@@ -253,5 +419,8 @@ def validate_grid_config(
         "full_range_notional": round(full_notional, 6),
         "shortfall": round(shortfall, 6),
         "insufficient_funds": insufficient_funds,
+        "min_pair_profit_pct": min_pair_profit_pct,
+        "liquidation_price": round(liq_price, 6) if liq_price is not None else None,
+        "liquidation_in_range": liq_in_range,
         "step_size": round((upper_price - lower_price) / grid_count, 8) if grid_count > 0 and upper_price > lower_price else 0.0,
     }

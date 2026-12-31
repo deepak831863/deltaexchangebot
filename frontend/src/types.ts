@@ -227,7 +227,7 @@ export interface BotSummary {
   stop_loss_pct?: number | null
   dca_tp_price?: number | null
   repeat_cycles?: boolean
-  status: 'running' | 'waiting_trigger' | 'waiting_funds' | 'paused' | 'stopped' | 'error'
+  status: 'running' | 'opening_position' | 'placing_grid' | 'closing' | 'waiting_trigger' | 'waiting_funds' | 'paused' | 'stopped' | 'error'
   status_reason?: string
   final_report?: FinalReport | null
   cycle_reports?: FinalReport[]

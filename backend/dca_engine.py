@@ -55,7 +55,7 @@ def build_dca_ladder(
     orders: list[dict[str, Any]] = []
     cum_qty = max(1, int(base_order_size))
     cum_cost = entry_price * cum_qty
-    cum_dev_pct = 0.0
+    prev_level_px = entry_price
     cur_step = max(0.1, float(price_deviation_pct))
     cur_vol = float(max(1, int(safety_order_size)))
 
@@ -63,11 +63,14 @@ def build_dca_ladder(
     total_notional = base_notional
 
     for i in range(1, max(0, int(max_safety_orders)) + 1):
-        cum_dev_pct += cur_step
+        # Spec §8: multiplicative step from previous level: prev * (1 - d) Long, prev * (1 + d) Short
         if d == "long":
-            trig_px = snap_price(max(tick_size, entry_price * (1.0 - cum_dev_pct / 100.0)), tick_size)
+            raw_px = max(tick_size, prev_level_px * (1.0 - cur_step / 100.0))
         else:
-            trig_px = snap_price(entry_price * (1.0 + cum_dev_pct / 100.0), tick_size)
+            raw_px = prev_level_px * (1.0 + cur_step / 100.0)
+        trig_px = snap_price(raw_px, tick_size)
+        prev_level_px = trig_px
+        cum_dev_pct = abs(trig_px - entry_price) / entry_price * 100.0
 
         qty = max(1, int(round(cur_vol)))
         notional = trig_px * qty * cv

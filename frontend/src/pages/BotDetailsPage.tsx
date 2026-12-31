@@ -693,43 +693,67 @@ export function BotDetailsPage() {
         ) : fills.length === 0 ? (
           <div className="py-12 text-center text-sm text-txt-muted">No fills recorded yet.</div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-[#131417] text-txt-muted uppercase text-[10px]">
-                <tr>
-                  <th className="py-3 px-4">Time</th>
-                  <th className="py-3 px-3">Side</th>
-                  <th className="py-3 px-3 text-right">Fill Price</th>
-                  <th className="py-3 px-3 text-right">Size</th>
-                  <th className="py-3 px-3 text-right">Fee</th>
-                  <th className="py-3 px-3 text-right">Slippage</th>
-                  <th className="py-3 px-4 text-right">Realized PnL</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border/60 font-num">
-                {fills.map((f) => (
-                  <tr key={f.id}>
-                    <td className="py-2.5 px-4 text-txt-muted">
-                      {new Date(f.timestamp).toLocaleString()}
-                    </td>
-                    <td className={`py-2.5 px-3 uppercase font-bold ${f.side === 'buy' ? 'text-profit' : 'text-loss'}`}>
-                      {f.side}
-                    </td>
-                    <td className="py-2.5 px-3 text-right">${fmtPrice(f.price, bot.tick_size)}</td>
-                    <td className="py-2.5 px-3 text-right">{f.size}</td>
-                    <td className="py-2.5 px-3 text-right text-txt-muted">{fmtUsd(f.fee)}</td>
-                    <td className="py-2.5 px-3 text-right text-accent">{fmtUsd(f.slippage_cost ?? 0)}</td>
-                    <td
-                      className={`py-2.5 px-4 text-right font-semibold ${
-                        f.realized_pnl > 0 ? 'text-profit' : f.realized_pnl < 0 ? 'text-loss' : 'text-txt-muted'
-                      }`}
-                    >
-                      {fmtUsd(f.realized_pnl, true)}
-                    </td>
+          <div className="space-y-2">
+            <p className="px-4 pt-3 text-[11px] text-txt-muted">
+              <strong className="text-profit">Grid Pair Profit</strong> matches each buy/sell pair directly (like Pionex — positive whenever spread beats fees).{' '}
+              <strong className="text-txt-primary">Avg-Entry PnL</strong> compares against the average price of all open contracts, so one closing fill can look negative while the remaining contracts hold an equal unrealized gain.
+            </p>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#131417] text-txt-muted uppercase text-[10px]">
+                  <tr>
+                    <th className="py-3 px-4">Time</th>
+                    <th className="py-3 px-3">Side</th>
+                    <th className="py-3 px-3 text-right">Fill Price</th>
+                    <th className="py-3 px-3 text-right">Size</th>
+                    <th className="py-3 px-3 text-right">Fee</th>
+                    <th className="py-3 px-3 text-right">Slippage</th>
+                    <th className="py-3 px-3 text-right">Grid Pair Profit</th>
+                    <th className="py-3 px-4 text-right">Avg-Entry PnL</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-border/60 font-num">
+                  {fills.map((f) => {
+                    const pairPnl = f.grid_profit_delta
+                    return (
+                      <tr key={f.id}>
+                        <td className="py-2.5 px-4 text-txt-muted">
+                          {new Date(f.timestamp).toLocaleString()}
+                        </td>
+                        <td className={`py-2.5 px-3 uppercase font-bold ${f.side === 'buy' ? 'text-profit' : 'text-loss'}`}>
+                          {f.side}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">${fmtPrice(f.price, bot.tick_size)}</td>
+                        <td className="py-2.5 px-3 text-right">{f.size}</td>
+                        <td className="py-2.5 px-3 text-right text-txt-muted">${(f.fee ?? 0).toFixed(4)}</td>
+                        <td className="py-2.5 px-3 text-right text-accent">${(f.slippage_cost ?? 0).toFixed(4)}</td>
+                        <td
+                          className={`py-2.5 px-3 text-right font-bold ${
+                            pairPnl == null
+                              ? 'text-txt-muted'
+                              : pairPnl > 0
+                              ? 'text-profit'
+                              : pairPnl < 0
+                              ? 'text-loss'
+                              : 'text-txt-muted'
+                          }`}
+                          title={f.paired_entry_price ? `Paired with $${fmtPrice(f.paired_entry_price, bot.tick_size)}` : 'Opening order (no closed pair yet)'}
+                        >
+                          {pairPnl == null ? 'Open' : `${pairPnl >= 0 ? '+' : '-'}$${Math.abs(pairPnl).toFixed(4)}`}
+                        </td>
+                        <td
+                          className={`py-2.5 px-4 text-right font-semibold ${
+                            f.realized_pnl > 0 ? 'text-profit' : f.realized_pnl < 0 ? 'text-loss' : 'text-txt-muted'
+                          }`}
+                        >
+                          {fmtUsd(f.realized_pnl, true)}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>

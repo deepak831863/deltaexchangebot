@@ -274,6 +274,8 @@ export interface BotFill {
   size: number
   fee: number
   realized_pnl: number
+  grid_profit_delta?: number | null
+  paired_entry_price?: number | null
   level_index: number
   leg?: 'L' | 'S'
   timestamp: string

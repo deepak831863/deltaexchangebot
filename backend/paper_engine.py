@@ -58,6 +58,8 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
     occupied = {int(o["level_index"]) for o in existing_open}
 
     # Execute initial position fill only if starting fresh
+    init_exec_price = 0.0
+    init_fee_per_contract = 0.0
     if init_signed_qty != 0 and pos_size == 0 and not existing_open:
         init_side = "buy" if init_signed_qty > 0 else "sell"
         init_qty = abs(init_signed_qty)
@@ -65,6 +67,8 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
         slip_cost = calculate_slippage_cost(mark_price, exec_price, init_side, init_qty, cv)
         total_slippage_cost += slip_cost
         fee = exec_price * init_qty * cv * maker_fee
+        init_exec_price = exec_price
+        init_fee_per_contract = fee / float(max(1, init_qty))
         trading_fees += fee
         pos_size, entry_price, delta_rpnl = apply_fill_to_position(
             pos_size, entry_price, init_side, exec_price, init_qty, cv
@@ -110,6 +114,8 @@ async def seed_bot_orders(bot: dict[str, Any], mark_price: float) -> list[dict[s
             "filled_size": 0,
             "reduce_only": p.reduce_only,
             "post_only": p.post_only,
+            "paired_entry_price": round(init_exec_price, 6) if (p.reduce_only and init_exec_price > 0) else None,
+            "paired_entry_fee_unit": round(init_fee_per_contract, 8) if (p.reduce_only and init_exec_price > 0) else 0.0,
             "status": "open",
             "created_at": now_iso,
             "updated_at": now_iso,
@@ -328,20 +334,32 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
                 continue
             remaining = min(remaining, abs(pos_size))
 
-        exec_price = apply_slippage_price(o_price, side, slippage_pct, tick_size)
-        slip_cost = calculate_slippage_cost(o_price, exec_price, side, remaining, cv)
+        # Resting post-only maker limit orders fill at their exact limit price (never worse).
+        # Slippage only applies to market orders (initial launch position & stop/close orders).
+        if o.get("post_only", True):
+            exec_price = o_price
+            slip_cost = 0.0
+        else:
+            exec_price = apply_slippage_price(o_price, side, slippage_pct, tick_size)
+            slip_cost = calculate_slippage_cost(o_price, exec_price, side, remaining, cv)
         total_slippage_cost += slip_cost
         fee = exec_price * remaining * cv * maker_fee
         trading_fees += fee
-        prev_entry = entry_price
         pos_size, entry_price, delta_rpnl = apply_fill_to_position(
             pos_size, entry_price, side, exec_price, remaining, cv
         )
         realized_pnl += delta_rpnl - fee
-        if delta_rpnl > 0:
-            # Spec §4: profit of one completed pair = q * (sell - buy) - BOTH fees
-            entry_fee_est = prev_entry * remaining * cv * maker_fee if prev_entry > 0 else fee
-            grid_profit += delta_rpnl - fee - entry_fee_est
+
+        # True Pionex Grid Pair Profit: match directly against the paired parent order!
+        paired_px = o.get("paired_entry_price")
+        grid_profit_delta: float | None = None
+        if paired_px is not None and float(paired_px) > 0:
+            p_px = float(paired_px)
+            p_fee = float(o.get("paired_entry_fee_unit") or 0.0) * remaining
+            gross_pair = (exec_price - p_px) * remaining * cv if side == "sell" else (p_px - exec_price) * remaining * cv
+            grid_profit_delta = gross_pair - fee - p_fee
+            grid_profit += grid_profit_delta
+
         fills_count += 1
         any_fill = True
 
@@ -370,15 +388,19 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
             "size": remaining,
             "fee": round(fee, 6),
             "realized_pnl": round(delta_rpnl, 6),
+            "grid_profit_delta": round(grid_profit_delta, 6) if grid_profit_delta is not None else None,
+            "paired_entry_price": round(float(paired_px), 6) if paired_px is not None else None,
             "level_index": int(o["level_index"]),
             "timestamp": now_iso,
         })
         fills_log.info(
-            "[PAPER] FILL %s L%d %s %d @ %s (exp %s slip=%.5f) rpnl=%.5f fee=%.5f",
-            symbol, o["level_index"], side, remaining, exec_price, o_price, slip_cost, delta_rpnl, fee,
+            "[PAPER] FILL %s L%d %s %d @ %s (exp %s slip=%.5f) avg_rpnl=%.5f pair_pnl=%s fee=%.5f",
+            symbol, o["level_index"], side, remaining, exec_price, o_price, slip_cost, delta_rpnl,
+            f"{grid_profit_delta:.5f}" if grid_profit_delta is not None else "open", fee,
         )
 
-        # Place paired replacement order
+        # Place paired replacement order (carry paired entry price/fee if this fill OPENED a new pair)
+        is_closing_pair = paired_px is not None and float(paired_px) > 0
         nxt = next_order_after_fill(
             levels=levels,
             filled_level_index=int(o["level_index"]),
@@ -402,6 +424,8 @@ async def tick_paper_bot(bot: dict[str, Any], mark_price: float) -> None:
                     "filled_size": 0,
                     "reduce_only": nxt.reduce_only,
                     "post_only": nxt.post_only,
+                    "paired_entry_price": None if is_closing_pair else round(exec_price, 6),
+                    "paired_entry_fee_unit": 0.0 if is_closing_pair else round(fee / float(max(1, remaining)), 8),
                     "status": "open",
                     "created_at": now_iso,
                     "updated_at": now_iso,

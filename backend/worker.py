@@ -232,9 +232,21 @@ class BotWorker:
         trading_fees = float(bot.get("trading_fees", 0.0)) + fee
         realized_pnl = float(bot.get("realized_pnl", 0.0)) + delta_rpnl - fee
         grid_profit = float(bot.get("grid_profit", 0.0))
-        if delta_rpnl > 0:
+
+        # True Pionex Grid Pair Profit: match directly against the paired parent order!
+        paired_px = local.get("paired_entry_price")
+        grid_profit_delta: float | None = None
+        if paired_px is not None and float(paired_px) > 0:
+            p_px = float(paired_px)
+            p_fee = float(local.get("paired_entry_fee_unit") or 0.0) * delta_qty
+            gross_pair = (fill_price - p_px) * delta_qty * cv if side == "sell" else (p_px - fill_price) * delta_qty * cv
+            grid_profit_delta = gross_pair - fee - p_fee
+            grid_profit += grid_profit_delta
+        elif delta_rpnl > 0:
+            # Backward-compatible fallback for older orders opened before paired tracking
             entry_fee_est = prev_entry * delta_qty * cv * maker_fee if prev_entry > 0 else fee
-            grid_profit += delta_rpnl - fee - entry_fee_est
+            grid_profit_delta = delta_rpnl - fee - entry_fee_est
+            grid_profit += grid_profit_delta
 
         try:
             await db.fills.insert_one({
@@ -248,6 +260,8 @@ class BotWorker:
                 "size": delta_qty,
                 "fee": round(fee, 6),
                 "realized_pnl": round(delta_rpnl, 6),
+                "grid_profit_delta": round(grid_profit_delta, 6) if grid_profit_delta is not None else None,
+                "paired_entry_price": round(float(paired_px), 6) if paired_px is not None else None,
                 "level_index": int(local["level_index"]),
                 "timestamp": now_iso,
             })
@@ -281,7 +295,15 @@ class BotWorker:
             return
 
         # Spec §10: For partial fills, place the opposite order ONLY for the filled delta quantity
-        await self._place_live_replacement(bot, int(local["level_index"]), side, delta_qty)
+        is_closing_pair = paired_px is not None and float(paired_px) > 0
+        await self._place_live_replacement(
+            bot,
+            int(local["level_index"]),
+            side,
+            delta_qty,
+            paired_entry_price=None if is_closing_pair else round(fill_price, 6),
+            paired_entry_fee_unit=0.0 if is_closing_pair else round(fee / float(max(1, delta_qty)), 8),
+        )
 
     async def _handle_live_dca_order_fill(
         self,
@@ -387,7 +409,15 @@ class BotWorker:
             else:
                 await stop_live_bot(bot, close_position=False, reason="dca_take_profit_complete")
 
-    async def _place_live_replacement(self, bot: dict[str, Any], filled_idx: int, filled_side: str, filled_size: int) -> None:
+    async def _place_live_replacement(
+        self,
+        bot: dict[str, Any],
+        filled_idx: int,
+        filled_side: str,
+        filled_size: int,
+        paired_entry_price: float | None = None,
+        paired_entry_fee_unit: float = 0.0,
+    ) -> None:
         paused, _ = await is_trading_paused()
         if paused:
             return
@@ -438,6 +468,8 @@ class BotWorker:
                 "filled_size": 0,
                 "reduce_only": nxt.reduce_only,
                 "post_only": True,
+                "paired_entry_price": paired_entry_price,
+                "paired_entry_fee_unit": paired_entry_fee_unit,
                 "status": "open",
                 "created_at": now_iso,
                 "updated_at": now_iso,
@@ -1039,6 +1071,8 @@ async def start_live_bot_orders(bot: dict[str, Any], mark_price: float) -> dict[
                 "filled_size": 0,
                 "reduce_only": p.reduce_only,
                 "post_only": True,
+                "paired_entry_price": round(init_entry_px, 6) if (p.reduce_only and init_entry_px > 0) else None,
+                "paired_entry_fee_unit": 0.0,
                 "status": "open",
                 "created_at": now_iso,
                 "updated_at": now_iso,

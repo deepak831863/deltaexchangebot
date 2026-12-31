@@ -244,7 +244,7 @@ async def test_duplicate_fill_and_partial_fill_handling(monkeypatch):
     fake_db = FakeDB()
     replacements = []
 
-    async def fake_replace(bot, idx, side, qty):
+    async def fake_replace(bot, idx, side, qty, **kwargs):
         replacements.append((idx, side, qty))
 
     bw = worker.BotWorker()
@@ -351,3 +351,112 @@ async def test_restart_recovery_repairs_only_missing_levels(monkeypatch):
     # Only L1 (62000 buy) and L4 (68000 sell) should be placed; L0 and L3 left untouched!
     assert repaired == 2
     assert {(o["side"], o["limit_price"]) for o in placed} == {("buy", "62000"), ("sell", "68000")}
+
+
+@pytest.mark.asyncio
+async def test_paired_grid_profit_positive_even_when_avg_entry_pnl_negative(monkeypatch):
+    """Reproduces the exact OILUSD screenshot scenario:
+    4 sells open Short 4 at 134.55, 135.17, 135.79, 136.41 (avg=135.48).
+    Paired BUY for the top 136.41 sell fills at 135.79:
+      - Avg-Entry Realized PnL is negative (-0.031)
+      - TRUE Pionex Grid Pair Profit MUST BE POSITIVE (+$0.0566 after both fees!)
+      - Resting post-only limit BUY MUST fill at 135.79 (NO artificial slippage worse than limit!)
+    """
+    from backend import paper_engine
+
+    class FakeCursor:
+        def __init__(self, items):
+            self._items = items
+
+        async def to_list(self, length=None):
+            return list(self._items)
+
+    class FakeCollection:
+        def __init__(self, docs=None):
+            self.docs = list(docs or [])
+
+        def find(self, filt, proj=None):
+            res = []
+            for d in self.docs:
+                ok = True
+                for k, v in filt.items():
+                    if isinstance(v, dict) and "$in" in v:
+                        if d.get(k) not in v["$in"]:
+                            ok = False
+                    elif d.get(k) != v:
+                        ok = False
+                if ok:
+                    res.append(dict(d))
+            return FakeCursor(res)
+
+        async def insert_one(self, doc):
+            self.docs.append(dict(doc))
+
+        async def update_one(self, filt, upd):
+            for d in self.docs:
+                if all(d.get(k) == v for k, v in filt.items()):
+                    for k, v in (upd.get("$set") or {}).items():
+                        d[k] = v
+                    return
+
+    class FakeDB:
+        def __init__(self):
+            self.grid_orders = FakeCollection([{
+                "client_order_id": "goil1",
+                "bot_id": "oilbot",
+                "symbol": "OILUSD",
+                "level_index": 3,
+                "price": 135.79,
+                "side": "buy",
+                "size": 1,
+                "filled_size": 0,
+                "reduce_only": False,
+                "post_only": True,
+                "paired_entry_price": 136.41,
+                "paired_entry_fee_unit": 136.41 * 0.1 * 0.0002,
+                "status": "open",
+            }])
+            self.bots = FakeCollection([{
+                "id": "oilbot",
+                "symbol": "OILUSD",
+                "status": "running",
+                "direction": "neutral",
+                "levels": [133.93, 134.55, 135.17, 135.79, 136.41, 137.03],
+                "contract_value": 0.1,
+                "maker_fee": 0.0002,
+                "slippage_pct": 0.10,  # would have shifted limit buy UP to 135.93 before fix!
+                "tick_size": 0.01,
+                "leverage": 3,
+                "maintenance_margin": 0.5,
+                "position_size": -4,
+                "entry_price": 135.48,  # avg of 134.55, 135.17, 135.79, 136.41
+                "realized_pnl": 0.0,
+                "grid_profit": 0.0,
+                "trading_fees": 0.0,
+                "total_slippage_cost": 0.0,
+                "fills_count": 4,
+                "max_position": 20,
+            }])
+            self.fills = FakeCollection()
+
+    fake_db = FakeDB()
+    monkeypatch.setattr(paper_engine, "get_db", lambda: fake_db)
+
+    await paper_engine.tick_paper_bot(fake_db.bots.docs[0], mark_price=135.75)
+
+    fill = fake_db.fills.docs[0]
+    bot = fake_db.bots.docs[0]
+    # 1. Resting post-only limit BUY filled at exact limit price 135.79 (NO artificial slippage!)
+    assert fill["price"] == 135.79
+    assert fill["slippage_cost"] == 0.0
+    # 2. Avg-entry realized PnL looks negative (-0.031) due to weighted average accounting
+    assert fill["realized_pnl"] == pytest.approx(-0.031, abs=0.001)
+    # 3. TRUE Pionex Grid Pair Profit is POSITIVE (+0.0566 after BOTH fees!)
+    assert fill["grid_profit_delta"] > 0.05
+    assert bot["grid_profit"] == pytest.approx((136.41 - 135.79) * 0.1 - (136.41 + 135.79) * 0.1 * 0.0002, abs=1e-4)
+    # 4. Replacement opening SELL at L4 (136.41) has paired_entry_price=None (fresh cycle!)
+    new_orders = [o for o in fake_db.grid_orders.docs if o["status"] == "open"]
+    assert len(new_orders) == 1
+    assert new_orders[0]["side"] == "sell"
+    assert new_orders[0]["price"] == 136.41
+    assert new_orders[0]["paired_entry_price"] is None

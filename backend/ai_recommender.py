@@ -290,15 +290,18 @@ def _score_and_plan_market(
     }
 
 
-async def _gemini_portfolio_summary(picks: list[dict[str, Any]], alerts: list[dict[str, Any]]) -> str:
+async def _gemini_portfolio_summary(
+    picks: list[dict[str, Any]],
+    alerts: list[dict[str, Any]],
+) -> tuple[str, str, list[dict[str, str]]]:
     cfg = await _get_ai_cfg()
     enc = cfg.get("gemini_api_key_enc") or ""
     if not enc:
-        return ""
+        return "", "quant_engine", []
     try:
         api_key = decrypt_secret(enc)
         if not api_key:
-            return ""
+            return "", "quant_engine", []
         model = str(cfg.get("model") or DEFAULT_MODEL)
         top_compact = [
             {
@@ -321,31 +324,63 @@ async def _gemini_portfolio_summary(picks: list[dict[str, Any]], alerts: list[di
         ]
         prompt = (
             "You are a concise, honest crypto/macro strategist for a Delta Exchange India trader running 1-week to 1-month grid/DCA bots.\n"
-            "Given these quantitative setups and recent news, write a crisp 3-4 sentence portfolio recommendation:\n"
+            "Search the web for the latest macro, Fed, crypto, gold/silver, and stock catalysts for the top tickers below, then write a crisp 3-5 sentence portfolio recommendation:\n"
             "- Suggest splitting capital across 2-3 uncorrelated top picks (e.g. Metal + Crypto + Stock/ETF)\n"
-            "- Warn clearly about the main downside risk & low-liquidity traps\n"
+            "- Cite key upcoming catalysts or macro risks affecting the next 1-4 weeks\n"
+            "- Warn clearly about low-liquidity traps\n"
             "- NEVER promise guaranteed profits.\n\n"
             f"TOP SETUPS: {json.dumps(top_compact)}\nNEWS: {json.dumps(news_compact)}"
         )
         url = f"{GEMINI_API_BASE}/{model}:generateContent"
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            # First try with Gemini Google Search Grounding (deep live web search using the same API key)
             resp = await client.post(
                 url,
                 params={"key": api_key},
-                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 300}},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "tools": [{"google_search": {}}],
+                    "generationConfig": {"temperature": 0.3, "maxOutputTokens": 450},
+                },
             )
+            used_search = resp.status_code == 200
+            if not used_search:
+                # Fallback to standard Gemini without Search Grounding if unavailable on this tier/model
+                resp = await client.post(
+                    url,
+                    params={"key": api_key},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 350},
+                    },
+                )
             if resp.status_code == 200:
                 data = resp.json()
-                return (
-                    data.get("candidates", [{}])[0]
-                    .get("content", {})
+                cand = (data.get("candidates") or [{}])[0]
+                text = (
+                    (cand.get("content") or {})
                     .get("parts", [{}])[0]
                     .get("text", "")
                     .strip()
                 )
+                sources: list[dict[str, str]] = []
+                seen_urls: set[str] = set()
+                gm = cand.get("groundingMetadata") or {}
+                for chunk in gm.get("groundingChunks") or []:
+                    web = chunk.get("web") or {}
+                    u = str(web.get("uri") or "").strip()
+                    t = str(web.get("title") or u).strip()
+                    if u and u not in seen_urls:
+                        seen_urls.add(u)
+                        sources.append({"title": t[:80], "url": u})
+                    if len(sources) >= 6:
+                        break
+                if text:
+                    engine = "gemini_web_search" if (used_search and sources) else "gemini"
+                    return text, engine, sources
     except Exception as exc:
         errors_log.warning("Gemini portfolio summary skipped: %s", exc)
-    return ""
+    return "", "quant_engine", []
 
 
 async def generate_recommendations() -> dict[str, Any]:
@@ -371,9 +406,8 @@ async def generate_recommendations() -> dict[str, Any]:
     picks = [r for r in results if r is not None]
     picks.sort(key=lambda x: x["score"], reverse=True)
 
-    # Generate strategist summary (Gemini if key saved, else deterministic quantitative summary)
-    summary = await _gemini_portfolio_summary(picks, recent_alerts)
-    summary_engine = "gemini" if summary else "quant_engine"
+    # Generate strategist summary (Gemini + Google Search Grounding if key saved, else quant summary)
+    summary, summary_engine, web_sources = await _gemini_portfolio_summary(picks, recent_alerts)
     if not summary and picks:
         best_metal = next((p for p in picks if p["category"] == "commodities"), None)
         best_crypto = next((p for p in picks if p["category"] == "crypto"), None)
@@ -397,6 +431,7 @@ async def generate_recommendations() -> dict[str, Any]:
         "horizon": "1 week – 1 month",
         "summary": summary,
         "summary_engine": summary_engine,
+        "web_sources": web_sources,
         "total_scanned": len(picks),
         "picks": picks,
     }

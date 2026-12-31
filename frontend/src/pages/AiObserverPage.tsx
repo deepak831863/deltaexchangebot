@@ -362,6 +362,7 @@ export function AiObserverPage() {
           <div className="flex items-center gap-2 flex-wrap">
             <KeyRound className="w-4 h-4 text-accent" />
             <h2 className="text-sm font-bold text-txt-primary">Gemini API Configuration</h2>
+            <span className="text-[11px] text-txt-muted">· powers News Observer &amp; live web search in 1W–1M Recommendations</span>
             <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-xs text-accent hover:underline ml-1">
               Get free Gemini API key →
             </a>
@@ -448,17 +449,45 @@ export function AiObserverPage() {
       {view === 'setups' ? (
         <div className="space-y-5">
           {recs?.summary && (
-            <div className="bg-card border border-accent/35 rounded-2xl p-5 space-y-2">
+            <div className="bg-card border border-accent/35 rounded-2xl p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-accent flex items-center gap-2">
                   <Trophy className="w-4 h-4" />
                   1-Week to 1-Month Portfolio Recommendation
                 </h2>
-                <span className="text-[11px] font-num text-txt-muted">
-                  Engine: {recs.summary_engine} · Updated {formatDateTime(recs.generated_at)}
-                </span>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-num">
+                  <span className="px-2.5 py-1 rounded-full bg-page border border-border text-txt-muted">
+                    {recs.summary_engine === 'gemini_web_search'
+                      ? 'Gemini + Live Web Search'
+                      : recs.summary_engine === 'gemini'
+                      ? 'Gemini AI'
+                      : 'Quant Engine (add Gemini key for Web Search)'}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-accent/15 border border-accent/30 text-accent font-semibold">
+                    <Clock className="w-3.5 h-3.5" />
+                    {formatDateTime(recs.generated_at)}
+                  </span>
+                </div>
               </div>
               <p className="text-xs sm:text-sm text-txt-primary leading-relaxed">{recs.summary}</p>
+              {recs.web_sources && recs.web_sources.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <span className="text-[10px] uppercase tracking-wider text-txt-muted font-semibold">Web Sources:</span>
+                  {recs.web_sources.map((src, i) => (
+                    <a
+                      key={i}
+                      href={src.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-page border border-border text-[11px] text-txt-primary hover:border-accent/50 hover:text-accent max-w-[220px] truncate"
+                      title={src.title}
+                    >
+                      <span className="truncate">{src.title}</span>
+                      <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                    </a>
+                  ))}
+                </div>
+              )}
               <p className="text-[11px] text-txt-muted flex items-center gap-1.5">
                 <ShieldAlert className="w-3.5 h-3.5 text-accent shrink-0" />
                 Scores measure liquidity, fee edge, 30d swing, Kaufman trend ratio, funding &amp; news — never guaranteed profit. Always paper-test first.
@@ -487,7 +516,12 @@ export function AiObserverPage() {
                           <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded bg-[#232429] text-txt-muted">{p.category}</span>
                           <span className={`text-[10px] uppercase font-bold ${riskCls}`}>{p.risk_level} Risk</span>
                         </div>
-                        <p className="text-xs text-txt-muted mt-0.5">{p.name} · Live: <span className="font-num text-txt-primary">${fmtPrice(p.mark_price, p.tick_size)}</span></p>
+                        <p className="text-xs text-txt-muted mt-0.5">
+                          {p.name} · Live: <span className="font-num text-txt-primary">${fmtPrice(p.mark_price, p.tick_size)}</span>
+                          {recs?.generated_at && (
+                            <span className="font-num text-[10px] text-txt-muted ml-2">· {formatDateTime(recs.generated_at)}</span>
+                          )}
+                        </p>
                       </div>
                       <div className={`px-3 py-1.5 rounded-xl border text-center shrink-0 ${scoreCls}`}>
                         <span className="font-num text-lg font-extrabold block leading-none">{p.score}</span>

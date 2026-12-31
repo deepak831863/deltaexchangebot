@@ -374,6 +374,7 @@ export interface RecommendationsPayload {
   horizon: string
   summary: string
   summary_engine: string
+  web_sources?: { title: string; url: string }[]
   total_scanned: number
   picks: RecommendationPick[]
 }

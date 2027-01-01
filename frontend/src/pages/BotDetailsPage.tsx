@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { ArrowLeft, Square, PlusCircle, RefreshCw, Pause, Play, ShieldCheck, ExternalLink, Sparkles } from 'lucide-react'
+import { ArrowLeft, Square, PlusCircle, RefreshCw, Pause, Play, ShieldCheck, ExternalLink, Sparkles, Infinity as InfinityIcon, RotateCcw } from 'lucide-react'
 import type { SeriesMarker, UTCTimestamp } from 'lightweight-charts'
 import { apiRequest, fmtDuration, fmtPrice, fmtUsd } from '../api/client'
 import type { BotFill, BotSummary, Candle, GridOrder } from '../types'
@@ -24,6 +24,21 @@ export function BotDetailsPage() {
   const [stopOpen, setStopOpen] = useState(false)
   const [closePos, setClosePos] = useState(true)
   const [aiChecking, setAiChecking] = useState(false)
+  const [resettingGrid, setResettingGrid] = useState(false)
+
+  const handleResetGrid = async () => {
+    if (!bot) return
+    setResettingGrid(true)
+    try {
+      const res = await apiRequest<{ result: { cancelled: number; placed: number } }>(`/api/bots/${bot.id}/reset-grid`, { method: 'POST' })
+      toast.success(`Grid reset around live price (cancelled ${res.result.cancelled}, placed ${res.result.placed})`)
+      loadDetails()
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed resetting grid')
+    } finally {
+      setResettingGrid(false)
+    }
+  }
 
   const loadDetails = useCallback(async () => {
     if (!id) return
@@ -262,6 +277,83 @@ export function BotDetailsPage() {
           )}
         </div>
       </div>
+
+      {/* Adaptive Infinity Grid Telemetry Card */}
+      {bot.bot_type === 'adaptive_infinity_grid' && (
+        <div className="bg-card border border-cyan-500/35 rounded-2xl p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <InfinityIcon className="w-4 h-4 text-cyan-400" />
+              <h2 className="text-sm font-bold text-txt-primary">Hybrid Adaptive Infinity Telemetry</h2>
+              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                Vol: {bot.volatility_regime || 'normal'}
+              </span>
+              <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-[#25262B] text-txt-primary">
+                Shift: {bot.shift_direction || 'sideways'} ({bot.shift_count ?? 0})
+              </span>
+            </div>
+            {isRunning && (
+              <button
+                onClick={handleResetGrid}
+                disabled={resettingGrid}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-300 text-xs font-bold"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${resettingGrid ? 'animate-spin' : ''}`} />
+                {resettingGrid ? 'Resetting…' : 'Reset Grid'}
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5 text-xs font-num">
+            <div className="bg-page border border-border rounded-lg p-2.5">
+              <span className="font-sans text-[10px] text-txt-muted block">Active Range</span>
+              <span className="text-txt-primary font-bold">${fmtPrice(bot.lower_price, bot.tick_size)}–${fmtPrice(bot.upper_price, bot.tick_size)}</span>
+            </div>
+            <div className="bg-page border border-border rounded-lg p-2.5">
+              <span className="font-sans text-[10px] text-txt-muted block">Previous Range</span>
+              <span className="text-txt-muted">{bot.previous_lower_price && bot.previous_upper_price ? `$${fmtPrice(bot.previous_lower_price, bot.tick_size)}–$${fmtPrice(bot.previous_upper_price, bot.tick_size)}` : '—'}</span>
+            </div>
+            <div className="bg-page border border-border rounded-lg p-2.5">
+              <span className="font-sans text-[10px] text-txt-muted block">Dynamic Spacing</span>
+              <span className="text-cyan-300 font-bold">{(bot.current_spacing_pct ?? 0).toFixed(3)}%</span>
+            </div>
+            <div className="bg-page border border-border rounded-lg p-2.5">
+              <span className="font-sans text-[10px] text-txt-muted block">ATR ({bot.atr_period ?? 14})</span>
+              <span className="text-txt-primary">{bot.current_atr ? `$${fmtPrice(bot.current_atr, bot.tick_size)} (${(bot.current_atr_pct ?? 0).toFixed(2)}%)` : '—'}</span>
+            </div>
+            <div className="bg-page border border-border rounded-lg p-2.5">
+              <span className="font-sans text-[10px] text-txt-muted block">Open Buys / Sells</span>
+              <span className="text-txt-primary">
+                <span className="text-profit font-bold">{openOrders.filter((o) => o.side === 'buy').length}</span>
+                {' / '}
+                <span className="text-loss font-bold">{openOrders.filter((o) => o.side === 'sell').length}</span>
+              </span>
+            </div>
+            <div className="bg-page border border-border rounded-lg p-2.5">
+              <span className="font-sans text-[10px] text-txt-muted block">Active / Max Levels</span>
+              <span className="text-txt-primary font-bold">{openOrders.length} / {bot.max_active_grid_levels ?? bot.grid_count}</span>
+            </div>
+          </div>
+          {bot.shift_history && bot.shift_history.length > 0 && (
+            <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+              <span className="text-[10px] uppercase font-bold text-txt-muted block">Shift History</span>
+              {bot.shift_history.slice().reverse().slice(0, 6).map((s) => (
+                <div key={s.id} className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-page/60 rounded px-2.5 py-1 font-num">
+                  <span className={s.direction === 'up' ? 'text-profit font-bold uppercase' : s.direction === 'down' ? 'text-loss font-bold uppercase' : 'text-cyan-300 font-bold uppercase'}>{s.direction}</span>
+                  <span className="text-txt-muted">${fmtPrice(s.previous_lower, bot.tick_size)}–${fmtPrice(s.previous_upper, bot.tick_size)} → <span className="text-txt-primary">${fmtPrice(s.new_lower, bot.tick_size)}–${fmtPrice(s.new_upper, bot.tick_size)}</span></span>
+                  <span className="text-[10px] text-txt-muted">space {s.spacing_pct.toFixed(2)}% · cxl {s.cancelled_count} / add {s.placed_count}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {bot.risk_events && bot.risk_events.length > 0 && (
+            <div className="rounded-lg border border-loss/35 bg-loss/10 p-2.5 text-[11px] text-loss space-y-0.5">
+              {bot.risk_events.slice(-3).map((re, i) => (
+                <p key={i}>• [{re.code}] {re.message}</p>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* AI Auto-Guard (30-Minute Monitor) Card */}
       <div className="bg-card border border-accent/30 rounded-2xl p-4 sm:p-5 space-y-3">

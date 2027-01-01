@@ -23,6 +23,13 @@ from backend.grid_math import (
     make_client_order_id,
 )
 from backend.logging_setup import conn_log, errors_log, fills_log, orders_log, pnl_log
+from backend.adaptive_infinity_engine import (
+    reconcile_live_adaptive_shift,
+    start_adaptive_infinity_paper,
+    start_live_adaptive_infinity_orders,
+    stop_adaptive_infinity_paper,
+    tick_adaptive_infinity_paper,
+)
 from backend.dca_engine import (
     build_dca_ladder,
     make_dca_client_order_id,
@@ -521,6 +528,13 @@ class BotWorker:
         for bot in live_bots:
             sym = bot["symbol"]
             px = prices.get(sym, float(bot.get("mark_price") or 0))
+            if bot.get("bot_type") == "adaptive_infinity_grid" and px > 0:
+                try:
+                    c_res = bot.get("volatility_interval", "1h")
+                    c_bars = await market_service.get_candles(sym, resolution=c_res, lookback_hours=48)
+                    await reconcile_live_adaptive_shift(bot, px, candles=c_bars)
+                except Exception as exc:
+                    errors_log.warning("Adaptive live shift check skipped for %s: %s", sym, exc)
             if bot.get("direction") == "hedged":
                 low = float(bot.get("lower_price") or 0)
                 high = float(bot.get("upper_price") or 0)
@@ -710,14 +724,22 @@ class BotWorker:
                 )
                 fresh = await db.bots.find_one({"id": b["id"]}) or b
                 if b["mode"] == "paper":
-                    if b.get("bot_type") == "futures_dca":
+                    if b.get("bot_type") == "adaptive_infinity_grid":
+                        c_res = b.get("volatility_interval", "1h")
+                        c_bars = await market_service.get_candles(b["symbol"], resolution=c_res, lookback_hours=48)
+                        await start_adaptive_infinity_paper(fresh, px, candles=c_bars)
+                    elif b.get("bot_type") == "futures_dca":
                         await start_dca_paper_cycle(fresh, px)
                     elif b.get("direction") == "hedged":
                         await seed_hedged_orders(fresh, px)
                     else:
                         await seed_bot_orders(fresh, px)
                 else:
-                    if b.get("bot_type") == "futures_dca":
+                    if b.get("bot_type") == "adaptive_infinity_grid":
+                        c_res = b.get("volatility_interval", "1h")
+                        c_bars = await market_service.get_candles(b["symbol"], resolution=c_res, lookback_hours=48)
+                        await start_live_adaptive_infinity_orders(fresh, px, candles=c_bars)
+                    elif b.get("bot_type") == "futures_dca":
                         await start_live_dca_bot_orders(fresh, px)
                     else:
                         await start_live_bot_orders(fresh, px)
@@ -740,7 +762,7 @@ class BotWorker:
         for bot in live_bots:
             if bot.get("status") != "running":
                 continue
-            if bot.get("bot_type") == "futures_dca" or bot.get("direction") == "hedged":
+            if bot.get("bot_type") in ("futures_dca", "adaptive_infinity_grid") or bot.get("direction") == "hedged":
                 continue
             levels = bot.get("levels") or []
             if not levels:
@@ -853,7 +875,13 @@ class BotWorker:
                             px = prices.get(b["symbol"], 0.0)
                             if px <= 0:
                                 continue
-                            if b.get("bot_type") == "futures_dca":
+                            if b.get("bot_type") == "adaptive_infinity_grid":
+                                tick_info = live_price_hub.tickers.get(b["symbol"].upper()) or {}
+                                f_rate = float(tick_info.get("funding_rate") or 0.0)
+                                c_res = b.get("volatility_interval", "1h")
+                                c_bars = await market_service.get_candles(b["symbol"], resolution=c_res, lookback_hours=48)
+                                await tick_adaptive_infinity_paper(b, px, candles=c_bars, funding_rate=f_rate)
+                            elif b.get("bot_type") == "futures_dca":
                                 await tick_dca_paper_bot(b, px)
                             elif b.get("direction") == "hedged":
                                 tick_info = live_price_hub.tickers.get(b["symbol"].upper()) or {}

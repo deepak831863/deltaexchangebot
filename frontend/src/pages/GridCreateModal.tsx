@@ -15,13 +15,15 @@ import {
   ExternalLink,
   Loader2,
   ShieldCheck,
+  Infinity as InfinityIcon,
+  BarChart3,
 } from 'lucide-react'
 import { Modal } from '../components/Modal'
 import { ChartGridPreview } from '../components/ChartGridPreview'
 import { GridMechanismCard } from '../components/GridMechanismCard'
 import { StrategyManagerModal } from '../components/StrategyManagerModal'
 import { apiRequest, fmtPct, fmtPrice, fmtUsd } from '../api/client'
-import type { AiSmartParamsResult, BotType, Candle, Market, Preset, RecommendationPick, WalletBreakdown } from '../types'
+import type { AdaptiveBacktestResult, AiSmartParamsResult, BotType, Candle, Market, Preset, RecommendationPick, WalletBreakdown } from '../types'
 import { useToast } from '../context/ToastContext'
 import { useSettings } from '../context/SettingsContext'
 
@@ -65,6 +67,13 @@ const BOT_TYPE_OPTIONS: {
     desc: 'Pre-configured ultra-wide Long grid (-30% to +150%, geometric) for macro uptrends.',
     icon: Rocket,
     color: 'border-[#B695F8] bg-[#241E30] text-[#B695F8]',
+  },
+  {
+    id: 'adaptive_infinity_grid',
+    name: 'Adaptive Infinity Grid',
+    desc: 'Self-shifting Infinity grid with ATR dynamic spacing, risk guards & backtester.',
+    icon: InfinityIcon,
+    color: 'border-cyan-400 bg-cyan-500/15 text-cyan-400',
   },
 ]
 
@@ -142,6 +151,20 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
   const [takeProfitPct, setTakeProfitPct] = useState(String(initialSetup?.dca?.take_profit_pct || 1.2))
   const [stopLossPct, setStopLossPct] = useState(initialSetup?.dca?.stop_loss_pct ? String(initialSetup.dca.stop_loss_pct) : '')
   const [repeatCycles, setRepeatCycles] = useState(initialSetup?.dca?.repeat_cycles ?? true)
+
+  // Adaptive Infinity Grid fields
+  const [atrPeriod, setAtrPeriod] = useState('14')
+  const [volInterval, setVolInterval] = useState<'5m' | '15m' | '1h' | '4h' | '1d'>('1h')
+  const [volMultiplier, setVolMultiplier] = useState('0.5')
+  const [minSpacingPct, setMinSpacingPct] = useState('0.3')
+  const [maxSpacingPct, setMaxSpacingPct] = useState('3.0')
+  const [maxActiveLevels, setMaxActiveLevels] = useState('24')
+  const [shiftThresholdPct, setShiftThresholdPct] = useState('1.0')
+  const [shiftCooldownSec, setShiftCooldownSec] = useState('300')
+  const [maxDrawdownPct, setMaxDrawdownPct] = useState('20')
+  const [backtestScenario, setBacktestScenario] = useState<'historical' | 'uptrend' | 'downtrend' | 'sideways' | 'high_volatility' | 'crash' | 'spike'>('historical')
+  const [backtestLoading, setBacktestLoading] = useState(false)
+  const [backtestRes, setBacktestRes] = useState<AdaptiveBacktestResult | null>(null)
 
   const [candles, setCandles] = useState<Candle[]>([])
   const [resolution, setResolution] = useState<'1m' | '5m' | '15m' | '1h' | '4h' | '1d'>('1h')
@@ -250,8 +273,16 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
       out.push(snapToTick(direction === 'short' ? Math.max(market.tick_size, mp * (1 - tp / 100)) : mp * (1 + tp / 100), market.tick_size))
       return out.sort((a, b) => a - b)
     }
+    if (botType === 'adaptive_infinity_grid') {
+      const mp = market.mark_price
+      if (mp <= 0) return []
+      const sp = Math.max(0.1, parseFloat(minSpacingPct) || 0.3) / 100
+      const cnt = Math.min(parseInt(maxActiveLevels, 10) || 24, Math.max(4, numGrids || 20))
+      const half = Math.floor(cnt / 2)
+      return Array.from({ length: half * 2 + 1 }, (_, i) => snapToTick(Math.max(market.tick_size, mp * Math.pow(1 + sp, i - half)), market.tick_size))
+    }
     return computeLevels(numLow, numHigh, numGrids, market.tick_size, spacingType)
-  }, [botType, numLow, numHigh, numGrids, market.tick_size, market.mark_price, spacingType, priceDeviationPct, stepScale, maxSafetyOrders, takeProfitPct, direction])
+  }, [botType, numLow, numHigh, numGrids, market.tick_size, market.mark_price, spacingType, priceDeviationPct, stepScale, maxSafetyOrders, takeProfitPct, direction, minSpacingPct, maxActiveLevels])
 
   const dcaCalc = useMemo(() => {
     const mp = market.mark_price
@@ -285,25 +316,34 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
   const calc = useMemo(() => {
     const cv = market.contract_value || 1
     const isDca = botType === 'futures_dca'
+    const isAdaptive = botType === 'adaptive_infinity_grid'
     const fullRangeNotional = isDca
       ? dcaCalc.totalNotional
       : levels.reduce((acc, p) => acc + p * numContracts * cv, 0)
-    const minRequiredMargin = isDca ? dcaCalc.minMargin : fullRangeNotional / Math.max(1, leverage)
-    const validRange = isDca ? market.mark_price > 0 : numLow > 0 && numHigh > numLow && numGrids >= 2 && numGrids <= 1000
-    const step = !isDca && validRange ? (numHigh - numLow) / numGrids : 0
-    const mid = validRange ? (isDca ? market.mark_price : (numLow + numHigh) / 2) : market.mark_price
-    const profitGrossPct = isDca ? parseFloat(takeProfitPct) || 1.2 : mid > 0 ? (step / mid) * 100 : 0
+    const minRequiredMargin = isAdaptive
+      ? Math.max(1, numInvest > 0 ? numInvest : 50)
+      : isDca
+      ? dcaCalc.minMargin
+      : fullRangeNotional / Math.max(1, leverage)
+    const validRange = isAdaptive
+      ? market.mark_price > 0
+      : isDca
+      ? market.mark_price > 0
+      : numLow > 0 && numHigh > numLow && numGrids >= 2 && numGrids <= 1000
+    const step = !isDca && !isAdaptive && validRange ? (numHigh - numLow) / numGrids : 0
+    const mid = validRange ? (isDca || isAdaptive ? market.mark_price : (numLow + numHigh) / 2) : market.mark_price
+    const profitGrossPct = isAdaptive ? parseFloat(minSpacingPct) || 0.3 : isDca ? parseFloat(takeProfitPct) || 1.2 : mid > 0 ? (step / mid) * 100 : 0
     const feeRoundTripPct = 2 * market.maker_fee * 100
     const profitNetPct = profitGrossPct - feeRoundTripPct
 
-    const requiredTotal = Math.max(minRequiredMargin, numInvest)
+    const requiredTotal = isAdaptive ? Math.max(0, numInvest) : Math.max(minRequiredMargin, numInvest)
     const insufficientFunds = requiredTotal > wallet.free_balance
     const shortfall = Math.max(0, requiredTotal - wallet.free_balance)
 
     const blockers: string[] = []
     if (!validRange) blockers.push('Price range must be valid (low < high) with 2–1000 grids.')
     if (numInvest <= 0) blockers.push('Enter an investment amount greater than $0.')
-    if (numInvest < minRequiredMargin) {
+    if (!isAdaptive && numInvest < minRequiredMargin) {
       blockers.push(`Investment (${fmtUsd(numInvest)}) is below minimum required (${fmtUsd(minRequiredMargin)}).`)
     }
     if (insufficientFunds && !queueIfInsufficient) {
@@ -395,6 +435,37 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
     toast.success('AI parameters & 30m Auto-Guard applied — review and click Create!')
   }
 
+  const handleRunBacktest = async () => {
+    setBacktestLoading(true)
+    setBacktestRes(null)
+    try {
+      const res = await apiRequest<AdaptiveBacktestResult>('/api/bots/adaptive-infinity/backtest', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: market.symbol,
+          scenario: backtestScenario,
+          resolution: volInterval,
+          investment: numInvest > 0 ? numInvest : 1000,
+          leverage,
+          grid_count: Math.min(100, Math.max(4, numGrids || 20)),
+          max_active_grid_levels: parseInt(maxActiveLevels, 10) || 24,
+          contracts_per_grid: numContracts,
+          atr_period: parseInt(atrPeriod, 10) || 14,
+          volatility_multiplier: parseFloat(volMultiplier) || 0.5,
+          min_grid_spacing_pct: parseFloat(minSpacingPct) || 0.3,
+          max_grid_spacing_pct: parseFloat(maxSpacingPct) || 3.0,
+          shift_threshold_pct: parseFloat(shiftThresholdPct) || 1.0,
+        }),
+      })
+      setBacktestRes(res)
+      toast.success(`Backtest done (${res.scenario}): Net ${res.net_profit >= 0 ? '+' : ''}$${res.net_profit.toFixed(2)}`)
+    } catch (err: any) {
+      toast.error(err?.message || 'Backtest failed')
+    } finally {
+      setBacktestLoading(false)
+    }
+  }
+
   const handleConfirmCreate = async () => {
     setSubmitting(true)
     try {
@@ -429,6 +500,15 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
         take_profit_pct: parseFloat(takeProfitPct) || 1.2,
         stop_loss_pct: stopLossPct ? parseFloat(stopLossPct) : null,
         repeat_cycles: repeatCycles,
+        atr_period: parseInt(atrPeriod, 10) || 14,
+        volatility_interval: volInterval,
+        volatility_multiplier: parseFloat(volMultiplier) || 0.5,
+        min_grid_spacing_pct: parseFloat(minSpacingPct) || 0.3,
+        max_grid_spacing_pct: parseFloat(maxSpacingPct) || 3.0,
+        max_active_grid_levels: parseInt(maxActiveLevels, 10) || 24,
+        shift_threshold_pct: parseFloat(shiftThresholdPct) || 1.0,
+        shift_cooldown_sec: parseInt(shiftCooldownSec, 10) || 300,
+        max_drawdown_pct: parseFloat(maxDrawdownPct) || 20.0,
       }
       const res = await apiRequest<{
         id: string
@@ -696,8 +776,8 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
               {/* Direction */}
               <div>
                 <label className="block text-xs text-txt-muted mb-1.5">Direction</label>
-                <div className={`grid gap-2 ${botType === 'futures_moon' ? 'grid-cols-1' : botType === 'futures_dca' ? 'grid-cols-2' : 'grid-cols-3'}`}>
-                  {(botType === 'futures_moon' ? (['long'] as const) : botType === 'futures_dca' ? (['long', 'short'] as const) : (['long', 'short', 'neutral'] as const)).map((d) => (
+                <div className={`grid gap-2 ${botType === 'futures_moon' ? 'grid-cols-1' : botType === 'futures_dca' || botType === 'adaptive_infinity_grid' ? 'grid-cols-2' : 'grid-cols-3'}`}>
+                  {(botType === 'futures_moon' ? (['long'] as const) : botType === 'futures_dca' ? (['long', 'short'] as const) : botType === 'adaptive_infinity_grid' ? (['neutral'] as const) : (['long', 'short', 'neutral'] as const)).map((d) => (
                     <button
                       key={d}
                       type="button"
@@ -721,7 +801,85 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
                 </div>
               </div>
 
-              {botType === 'futures_dca' ? (
+              {botType === 'adaptive_infinity_grid' ? (
+                <div className="space-y-2.5 rounded-xl bg-page border border-cyan-500/30 p-3">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-cyan-400">
+                    <span>Adaptive Volatility &amp; Infinity Shifting</span>
+                    <span>ATR Dynamic Range</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">ATR Period</label>
+                      <input type="number" min={3} max={100} value={atrPeriod} onChange={(e) => setAtrPeriod(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Vol Interval</label>
+                      <select value={volInterval} onChange={(e) => setVolInterval(e.target.value as any)} className="w-full h-8 px-2 rounded-lg bg-input border border-border text-xs">
+                        <option value="5m">5m</option>
+                        <option value="15m">15m</option>
+                        <option value="1h">1h</option>
+                        <option value="4h">4h</option>
+                        <option value="1d">1d</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Vol Multiplier</label>
+                      <input type="number" step="0.1" min="0.05" value={volMultiplier} onChange={(e) => setVolMultiplier(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Min Space %</label>
+                      <input type="number" step="0.05" min="0.1" value={minSpacingPct} onChange={(e) => setMinSpacingPct(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Max Space %</label>
+                      <input type="number" step="0.1" min="0.2" value={maxSpacingPct} onChange={(e) => setMaxSpacingPct(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Max Levels</label>
+                      <input type="number" min={4} max={100} value={maxActiveLevels} onChange={(e) => setMaxActiveLevels(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Shift Thresh %</label>
+                      <input type="number" step="0.1" min="0.1" value={shiftThresholdPct} onChange={(e) => setShiftThresholdPct(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Cooldown (s)</label>
+                      <input type="number" min={10} value={shiftCooldownSec} onChange={(e) => setShiftCooldownSec(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-txt-muted mb-1">Max DD %</label>
+                      <input type="number" min={1} max={95} value={maxDrawdownPct} onChange={(e) => setMaxDrawdownPct(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs" />
+                    </div>
+                  </div>
+                  <div className="pt-1 border-t border-border/60 flex items-center gap-2">
+                    <select value={backtestScenario} onChange={(e) => setBacktestScenario(e.target.value as any)} className="flex-1 h-8 px-2 rounded-lg bg-input border border-border text-xs">
+                      <option value="historical">Historical Delta Candles</option>
+                      <option value="uptrend">Stress: Strong Uptrend</option>
+                      <option value="downtrend">Stress: Strong Downtrend</option>
+                      <option value="sideways">Stress: Sideways</option>
+                      <option value="high_volatility">Stress: High Volatility</option>
+                      <option value="crash">Stress: Sudden Crash</option>
+                      <option value="spike">Stress: Sudden Spike</option>
+                    </select>
+                    <button type="button" onClick={handleRunBacktest} disabled={backtestLoading} className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-xs font-bold">
+                      <BarChart3 className="w-3.5 h-3.5" />
+                      {backtestLoading ? 'Testing…' : 'Backtest'}
+                    </button>
+                  </div>
+                  {backtestRes && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] font-num bg-card border border-border rounded-lg p-2">
+                      <div><span className="font-sans text-txt-muted block">Net Profit</span><strong className={backtestRes.net_profit >= 0 ? 'text-profit' : 'text-loss'}>{backtestRes.net_profit >= 0 ? '+' : ''}${backtestRes.net_profit.toFixed(2)} ({backtestRes.return_pct}%)</strong></div>
+                      <div><span className="font-sans text-txt-muted block">Max Drawdown</span><strong className="text-loss">-{backtestRes.max_drawdown_pct}%</strong></div>
+                      <div><span className="font-sans text-txt-muted block">Trades / Shifts</span><strong className="text-txt-primary">{backtestRes.num_trades} / {backtestRes.shift_count}</strong></div>
+                      <div><span className="font-sans text-txt-muted block">Win / Fees</span><strong className="text-accent">{backtestRes.win_rate}% · ${backtestRes.trading_fees.toFixed(2)}</strong></div>
+                    </div>
+                  )}
+                </div>
+              ) : botType === 'futures_dca' ? (
                 <div className="space-y-3">
                   <div className="grid grid-cols-3 gap-2">
                     <div>

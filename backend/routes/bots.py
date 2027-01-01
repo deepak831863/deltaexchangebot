@@ -6,6 +6,15 @@ from pydantic import BaseModel, Field
 
 from backend.bot_catalog import BOT_TYPES, VALID_BOT_TYPES
 from backend.db import get_db, utcnow_iso
+from backend.adaptive_infinity_engine import (
+    generate_synthetic_candles,
+    reconcile_live_adaptive_shift,
+    reset_adaptive_infinity_paper,
+    run_adaptive_infinity_backtest,
+    start_adaptive_infinity_paper,
+    start_live_adaptive_infinity_orders,
+    stop_adaptive_infinity_paper,
+)
 from backend.dca_engine import build_dca_ladder, start_dca_paper_cycle, stop_dca_paper_bot
 from backend.delta_client import DeltaApiError
 from backend.dual_grid_engine import seed_hedged_orders, stop_hedged_paper_bot
@@ -42,7 +51,7 @@ def _strip_id(doc: dict[str, Any]) -> dict[str, Any]:
 
 class CreateBotBody(BaseModel):
     symbol: str
-    bot_type: str = Field("futures_grid", pattern="^(futures_grid|cross_margin_grid|futures_dca|futures_moon)$")
+    bot_type: str = Field("futures_grid", pattern="^(futures_grid|cross_margin_grid|futures_dca|futures_moon|adaptive_infinity_grid)$")
     direction: str = Field("long", pattern="^(long|short|neutral|hedged)$")
     lower_price: float = Field(0.0, ge=0)
     upper_price: float = Field(0.0, ge=0)
@@ -75,6 +84,20 @@ class CreateBotBody(BaseModel):
     take_profit_pct: float = Field(1.2, ge=0.1, le=50.0)
     stop_loss_pct: float | None = Field(None, ge=0.5, le=95.0)
     repeat_cycles: bool = True
+    # Hybrid Adaptive Infinity Grid specific fields
+    atr_period: int = Field(14, ge=3, le=100)
+    volatility_interval: str = Field("1h", pattern="^(5m|15m|1h|4h|1d)$")
+    volatility_multiplier: float = Field(0.5, ge=0.05, le=5.0)
+    min_grid_spacing_pct: float = Field(0.3, ge=0.05, le=10.0)
+    max_grid_spacing_pct: float = Field(3.0, ge=0.1, le=20.0)
+    max_active_grid_levels: int = Field(24, ge=4, le=100)
+    shift_threshold_pct: float = Field(1.0, ge=0.1, le=20.0)
+    shift_cooldown_sec: int = Field(300, ge=10, le=86400)
+    max_position_exposure_usd: float = Field(0.0, ge=0.0)
+    min_available_margin_usd: float = Field(0.0, ge=0.0)
+    min_liq_distance_pct: float = Field(5.0, ge=1.0, le=50.0)
+    max_drawdown_pct: float = Field(20.0, ge=1.0, le=95.0)
+    pause_on_extreme_vol: bool = True
 
 
 class DcaPreviewBody(BaseModel):
@@ -547,6 +570,137 @@ async def create_bot(body: CreateBotBody):
         out["order_placement"] = placement_info
         return out
 
+    # === Hybrid Adaptive Infinity Grid Bot path ===
+    if bot_type == "adaptive_infinity_grid":
+        if direction not in ("neutral", "hedged"):
+            direction = "neutral"
+        if mark_price <= 0:
+            raise HTTPException(status_code=400, detail=f"No live mark price available for {market['symbol']}")
+        lev = min(body.leverage, int(market["max_leverage"]))
+        if body.investment > available and not body.queue_if_insufficient_funds:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient free balance (${available:.2f} free, need ${body.investment:.2f}).",
+            )
+        initial_status = "waiting_funds" if (body.investment > available and body.queue_if_insufficient_funds) else "running"
+        reserved_margin = 0.0 if initial_status == "waiting_funds" else round(body.investment, 6)
+        max_pos = body.max_position or (body.max_active_grid_levels * body.contracts_per_grid)
+        doc = {
+            "id": bot_id,
+            "bot_type": "adaptive_infinity_grid",
+            "symbol": market["symbol"],
+            "product_id": market["id"],
+            "mode": mode,
+            "testnet": testnet,
+            "region": region,
+            "direction": direction,
+            "spacing_type": "adaptive",
+            "bot_mode": "adaptive_infinity",
+            "lower_price": mark_price,
+            "upper_price": mark_price,
+            "previous_lower_price": None,
+            "previous_upper_price": None,
+            "levels": [],
+            "grid_count": min(body.grid_count, body.max_active_grid_levels),
+            "max_active_grid_levels": body.max_active_grid_levels,
+            "step_size": body.min_grid_spacing_pct,
+            "contracts_per_grid": body.contracts_per_grid,
+            "leverage": lev,
+            "margin_mode": margin_mode,
+            "slippage_pct": float(body.slippage_pct),
+            "atr_period": body.atr_period,
+            "volatility_interval": body.volatility_interval,
+            "volatility_multiplier": body.volatility_multiplier,
+            "min_grid_spacing_pct": body.min_grid_spacing_pct,
+            "max_grid_spacing_pct": body.max_grid_spacing_pct,
+            "shift_threshold_pct": body.shift_threshold_pct,
+            "shift_cooldown_sec": body.shift_cooldown_sec,
+            "max_position_exposure_usd": body.max_position_exposure_usd,
+            "min_available_margin_usd": body.min_available_margin_usd,
+            "min_liq_distance_pct": body.min_liq_distance_pct,
+            "max_drawdown_pct": body.max_drawdown_pct,
+            "pause_on_extreme_vol": body.pause_on_extreme_vol,
+            "current_spacing_pct": body.min_grid_spacing_pct,
+            "current_atr": 0.0,
+            "current_atr_pct": 0.0,
+            "rolling_vol_pct": 0.0,
+            "volatility_regime": "normal",
+            "shift_direction": "sideways",
+            "shift_count": 0,
+            "shift_history": [],
+            "risk_events": [],
+            "total_slippage_cost": 0.0,
+            "trading_fees": 0.0,
+            "funding_fees": 0.0,
+            "full_range_notional": 0.0,
+            "min_required_margin": round(body.investment, 6),
+            "reserved_margin": reserved_margin,
+            "allocated_margin": round(body.investment, 6),
+            "extra_margin": 0.0,
+            "actual_investment": round(body.investment, 6),
+            "margin_used": 0.0,
+            "grid_profit": 0.0,
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "total_pnl": 0.0,
+            "net_pnl": 0.0,
+            "peak_equity": round(body.investment, 6),
+            "fills_count": 0,
+            "restart_count": 0,
+            "position_size": 0,
+            "entry_price": 0.0,
+            "long_size": 0,
+            "long_entry_price": 0.0,
+            "long_realized_pnl": 0.0,
+            "long_unrealized_pnl": 0.0,
+            "short_size": 0,
+            "short_entry_price": 0.0,
+            "short_realized_pnl": 0.0,
+            "short_unrealized_pnl": 0.0,
+            "liquidation_price": None,
+            "mark_price": mark_price,
+            "max_position": max_pos,
+            "max_loss_usd": body.max_loss_usd,
+            "tick_size": tick,
+            "contract_value": cv,
+            "maker_fee": float(market["maker_fee"]),
+            "taker_fee": float(market["taker_fee"]),
+            "maintenance_margin": float(market.get("maintenance_margin", 0.5)),
+            "ai_monitor_enabled": bool(body.ai_monitor_enabled),
+            "ai_thesis": str(body.ai_thesis or "")[:600],
+            "ai_last_check_at": None,
+            "ai_last_verdict": None,
+            "ai_monitor_history": [],
+            "status": initial_status,
+            "status_reason": "" if initial_status == "running" else "Waiting for funds",
+            "pnl_settled_to_wallet": False,
+            "started_at": now_iso,
+            "stopped_at": None,
+            "updated_at": now_iso,
+        }
+        await db.bots.insert_one(doc)
+        placement_info = None
+        if initial_status == "running":
+            c_bars = await market_service.get_candles(market["symbol"], resolution=body.volatility_interval, lookback_hours=48)
+            if mode == "paper":
+                cnt = await start_adaptive_infinity_paper(doc, mark_price, candles=c_bars)
+                placement_info = {"placed": cnt, "failed": 0, "errors": [], "endpoint": "paper"}
+            else:
+                try:
+                    placement_info = await start_live_adaptive_infinity_orders(doc, mark_price, candles=c_bars)
+                except DeltaApiError as exc:
+                    await db.bots.update_one({"id": bot_id}, {"$set": {"status": "error", "status_reason": exc.message, "reserved_margin": 0.0}})
+                    raise HTTPException(status_code=400, detail=f"Delta rejected Adaptive Infinity orders: {exc.message}")
+                if placement_info["placed"] == 0:
+                    err_txt = "; ".join(placement_info["errors"]) or "0 orders placed"
+                    await db.bots.update_one({"id": bot_id}, {"$set": {"status": "error", "status_reason": err_txt, "reserved_margin": 0.0}})
+                    raise HTTPException(status_code=400, detail=f"0 orders placed on Delta: {err_txt}")
+        await record_event("info", "bot_created", f"Created Hybrid Adaptive Infinity Grid on {market['symbol']} [{initial_status}]", bot_id=bot_id)
+        fresh = await db.bots.find_one({"id": bot_id})
+        out = _strip_id(fresh or doc)
+        out["order_placement"] = placement_info
+        return out
+
     # === Grid Bot paths (Futures Grid, Cross Margin Grids, Futures Moon) ===
     lower_price = body.lower_price
     upper_price = body.upper_price
@@ -862,7 +1016,9 @@ async def stop_bot(bot_id: str, body: StopBotBody):
     prices = await market_service.get_live_prices([bot["symbol"]])
     mp = prices.get(bot["symbol"], float(bot.get("mark_price") or 0))
     if bot.get("mode") == "paper":
-        if bot.get("bot_type") == "futures_dca":
+        if bot.get("bot_type") == "adaptive_infinity_grid":
+            await stop_adaptive_infinity_paper(bot, mark_price=mp, close_position=body.close_position, reason="manual_stop")
+        elif bot.get("bot_type") == "futures_dca":
             await stop_dca_paper_bot(bot, mark_price=mp, close_position=body.close_position, reason="manual_stop")
         elif bot.get("direction") == "hedged":
             await stop_hedged_paper_bot(bot, mark_price=mp, reason="manual_stop", close_positions=body.close_position)
@@ -878,6 +1034,92 @@ async def stop_bot(bot_id: str, body: StopBotBody):
 
 class AiMonitorToggleBody(BaseModel):
     enabled: bool
+
+
+@router.post("/bots/{bot_id}/reset-grid")
+async def reset_bot_grid(bot_id: str):
+    """Re-center and re-space an Adaptive Infinity Grid around current live market price."""
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.get("bot_type") != "adaptive_infinity_grid":
+        raise HTTPException(status_code=400, detail="Reset Grid is supported for Hybrid Adaptive Infinity Grid bots")
+    if bot.get("status") not in ("running", "paused"):
+        raise HTTPException(status_code=400, detail="Bot must be running or paused to reset grid")
+    prices = await market_service.get_live_prices([bot["symbol"]])
+    mp = prices.get(bot["symbol"], float(bot.get("mark_price") or 0))
+    c_bars = await market_service.get_candles(bot["symbol"], resolution=bot.get("volatility_interval", "1h"), lookback_hours=48)
+    if bot.get("mode") == "paper":
+        res = await reset_adaptive_infinity_paper(bot, mp, candles=c_bars)
+    else:
+        res = await reconcile_live_adaptive_shift(bot, mp, candles=c_bars, force_reset=True)
+    fresh = await db.bots.find_one({"id": bot_id})
+    return {"ok": True, "result": res, "bot": _strip_id(fresh or bot)}
+
+
+@router.get("/bots/{bot_id}/adaptive-telemetry")
+async def get_adaptive_telemetry(bot_id: str):
+    db = get_db()
+    bot = await db.bots.find_one({"id": bot_id})
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    shifts = await db.grid_shifts.find({"bot_id": bot_id}, {"_id": 0}).sort("timestamp", -1).to_list(length=50)
+    vols = await db.volatility_readings.find({"bot_id": bot_id}, {"_id": 0}).sort("timestamp", -1).to_list(length=60)
+    return {"shifts": shifts, "volatility": vols, "risk_events": bot.get("risk_events", [])}
+
+
+class BacktestBody(BaseModel):
+    symbol: str = "BTCUSD"
+    scenario: str = Field("historical", pattern="^(historical|uptrend|downtrend|sideways|high_volatility|crash|spike)$")
+    lookback_hours: int = Field(24 * 14, ge=24, le=24 * 90)
+    resolution: str = Field("1h", pattern="^(5m|15m|1h|4h|1d)$")
+    investment: float = Field(1000.0, gt=0)
+    leverage: int = Field(2, ge=1, le=50)
+    grid_count: int = Field(20, ge=4, le=100)
+    max_active_grid_levels: int = Field(24, ge=4, le=100)
+    contracts_per_grid: int = Field(1, ge=1)
+    atr_period: int = Field(14, ge=3, le=100)
+    volatility_multiplier: float = Field(0.5, ge=0.05, le=5.0)
+    min_grid_spacing_pct: float = Field(0.3, ge=0.05, le=10.0)
+    max_grid_spacing_pct: float = Field(3.0, ge=0.1, le=20.0)
+    shift_threshold_pct: float = Field(1.0, ge=0.1, le=20.0)
+
+
+@router.post("/bots/adaptive-infinity/backtest")
+async def backtest_adaptive_infinity(body: BacktestBody):
+    market = await market_service.get_market(body.symbol)
+    mp = float((market or {}).get("mark_price") or 100000.0)
+    cv = float((market or {}).get("contract_value") or 0.001)
+    tick = float((market or {}).get("tick_size") or 0.5)
+    maker_fee = float((market or {}).get("maker_fee") or 0.0002)
+    f_rate = float((market or {}).get("funding_rate") or 0.01)
+
+    if body.scenario == "historical":
+        candles = await market_service.get_candles(body.symbol, resolution=body.resolution, lookback_hours=body.lookback_hours)
+        if len(candles) < 12:
+            raise HTTPException(status_code=400, detail=f"Not enough historical candles for {body.symbol}")
+    else:
+        candles = generate_synthetic_candles(body.scenario, start_price=mp if mp > 0 else 100000.0, bars=240)
+
+    return run_adaptive_infinity_backtest(
+        candles=candles,
+        investment=body.investment,
+        leverage=body.leverage,
+        grid_count=body.grid_count,
+        max_active_grid_levels=body.max_active_grid_levels,
+        contracts_per_grid=body.contracts_per_grid,
+        contract_value=cv,
+        tick_size=tick,
+        maker_fee=maker_fee,
+        funding_rate_8h_pct=f_rate,
+        atr_period=body.atr_period,
+        volatility_multiplier=body.volatility_multiplier,
+        min_grid_spacing_pct=body.min_grid_spacing_pct,
+        max_grid_spacing_pct=body.max_grid_spacing_pct,
+        shift_threshold_pct=body.shift_threshold_pct,
+        scenario_label=body.scenario,
+    )
 
 
 @router.post("/bots/{bot_id}/ai-monitor")
@@ -1022,7 +1264,9 @@ async def stop_all_bots(body: StopBotBody):
                 {"$set": {"status": "stopped", "status_reason": "emergency_stop_all", "stopped_at": utcnow_iso()}},
             )
         elif b.get("mode") == "paper":
-            if b.get("bot_type") == "futures_dca":
+            if b.get("bot_type") == "adaptive_infinity_grid":
+                await stop_adaptive_infinity_paper(b, mark_price=mp, close_position=body.close_position, reason="emergency_stop_all")
+            elif b.get("bot_type") == "futures_dca":
                 await stop_dca_paper_bot(b, mark_price=mp, close_position=body.close_position, reason="emergency_stop_all")
             elif b.get("direction") == "hedged":
                 await stop_hedged_paper_bot(b, mark_price=mp, reason="emergency_stop_all", close_positions=body.close_position)

@@ -280,12 +280,15 @@ def client_order_id_belongs_to_bot(
     short7 = clean_id[:7]
     if leg:
         lg = leg.upper()
-        return cid.startswith(f"g{lg}{short8}")
+        return cid.startswith(f"g{lg}{short8}") or cid.startswith(f"gA{lg}{short7}")
     return (
         cid.startswith(f"g{short8}")
         or cid.startswith(f"gD{short7}")
         or cid.startswith(f"gL{short8}")
         or cid.startswith(f"gS{short8}")
+        or cid.startswith(f"gAN{short7}")
+        or cid.startswith(f"gAL{short7}")
+        or cid.startswith(f"gAS{short7}")
     )
 
 

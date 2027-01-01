@@ -136,7 +136,7 @@ export interface FinalReport {
   cycle?: number
 }
 
-export type BotType = 'futures_grid' | 'cross_margin_grid' | 'futures_dca' | 'futures_moon'
+export type BotType = 'futures_grid' | 'cross_margin_grid' | 'futures_dca' | 'futures_moon' | 'adaptive_infinity_grid'
 
 export interface CrossMarginPool {
   active_count: number
@@ -236,6 +236,27 @@ export interface BotSummary {
   ai_last_check_at?: string | null
   ai_last_verdict?: AiMonitorVerdict | null
   ai_monitor_history?: AiMonitorVerdict[]
+  // Hybrid Adaptive Infinity Grid fields
+  previous_lower_price?: number | null
+  previous_upper_price?: number | null
+  current_spacing_pct?: number
+  current_atr?: number
+  current_atr_pct?: number
+  rolling_vol_pct?: number
+  volatility_regime?: string
+  shift_direction?: string
+  shift_count?: number
+  shift_history?: GridShiftRecord[]
+  risk_events?: { code: string; message: string; timestamp: string }[]
+  max_active_grid_levels?: number
+  atr_period?: number
+  volatility_interval?: string
+  volatility_multiplier?: number
+  min_grid_spacing_pct?: number
+  max_grid_spacing_pct?: number
+  shift_threshold_pct?: number
+  shift_cooldown_sec?: number
+  max_drawdown_pct?: number
   started_at: string
   stopped_at?: string | null
   tick_size: number
@@ -374,6 +395,44 @@ export interface RecommendationPick {
   }
   reasons: string[]
   risks: string[]
+}
+
+export interface GridShiftRecord {
+  id: string
+  direction: string
+  reason: string
+  trigger_price: number
+  previous_lower: number
+  previous_upper: number
+  new_lower: number
+  new_upper: number
+  spacing_pct: number
+  atr: number
+  volatility_regime: string
+  cancelled_count: number
+  placed_count: number
+  timestamp: string
+}
+
+export interface AdaptiveBacktestResult {
+  scenario: string
+  bars: number
+  start_price: number
+  end_price: number
+  price_change_pct: number
+  gross_profit: number
+  net_profit: number
+  return_pct: number
+  trading_fees: number
+  funding_costs: number
+  max_drawdown: number
+  max_drawdown_pct: number
+  win_rate: number
+  num_trades: number
+  shift_count: number
+  final_position: number
+  final_spacing_pct: number
+  capital_utilization_pct: number
 }
 
 export interface AiMonitorVerdict {

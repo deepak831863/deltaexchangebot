@@ -1,4 +1,4 @@
-"""Canonical definitions for the 4 Delta GridBot strategies."""
+"""Canonical definitions for the 5 Delta GridBot strategies."""
 
 BOT_TYPES: list[dict] = [
     {
@@ -42,6 +42,30 @@ BOT_TYPES: list[dict] = [
             "lower_pct_offset": -30.0,
             "upper_pct_offset": 150.0,
             "grid_count": 60,
+            "leverage": 2,
+            "margin_mode": "isolated",
+        },
+    },
+    {
+        "id": "adaptive_infinity_grid",
+        "name": "Hybrid Adaptive Infinity Grid",
+        "short_name": "Adaptive Infinity",
+        "description": "Self-adjusting grid combining Infinity upward/downward shifting, ATR-based dynamic spacing, exposure caps, risk guards, and backtesting.",
+        "accent": "cyan",
+        "supports_live": True,
+        "directions": ["neutral", "hedged"],
+        "defaults": {
+            "direction": "neutral",
+            "spacing_type": "arithmetic",
+            "grid_count": 20,
+            "max_active_grid_levels": 24,
+            "atr_period": 14,
+            "volatility_interval": "1h",
+            "volatility_multiplier": 0.5,
+            "min_grid_spacing_pct": 0.3,
+            "max_grid_spacing_pct": 3.0,
+            "shift_threshold_pct": 1.0,
+            "shift_cooldown_sec": 300,
             "leverage": 2,
             "margin_mode": "isolated",
         },

@@ -6,7 +6,7 @@ from backend.dca_engine import build_dca_ladder, make_dca_client_order_id
 
 def test_bot_catalog_has_exact_four_bots():
     ids = [b["id"] for b in BOT_TYPES]
-    assert ids == ["futures_grid", "cross_margin_grid", "futures_dca", "futures_moon"]
+    assert ids == ["futures_grid", "cross_margin_grid", "futures_dca", "futures_moon", "adaptive_infinity_grid"]
     assert BOT_TYPE_MAP["futures_moon"]["defaults"]["spacing_type"] == "geometric"
     assert BOT_TYPE_MAP["futures_moon"]["defaults"]["direction"] == "long"
     assert BOT_TYPE_MAP["futures_moon"]["defaults"]["lower_pct_offset"] == -30.0

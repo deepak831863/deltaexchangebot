@@ -9,6 +9,7 @@ const BOT_TYPE_BADGE: Record<string, { label: string; cls: string }> = {
   cross_margin_grid: { label: 'Cross Margin Grid', cls: 'bg-[#1D2430] text-[#7FB3F5] border border-[#7FB3F5]/30' },
   futures_dca: { label: 'Futures DCA Bot', cls: 'bg-profit/15 text-profit border border-profit/25' },
   futures_moon: { label: 'Futures Moon', cls: 'bg-[#241E30] text-[#B695F8] border border-[#B695F8]/30' },
+  adaptive_infinity_grid: { label: 'Adaptive Infinity', cls: 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30' },
 }
 import { PortfolioChart } from '../components/PortfolioChart'
 import { StrategyManagerModal } from '../components/StrategyManagerModal'

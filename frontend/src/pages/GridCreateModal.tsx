@@ -17,6 +17,8 @@ import {
   ShieldCheck,
   Infinity as InfinityIcon,
   BarChart3,
+  MessageSquare,
+  Send,
 } from 'lucide-react'
 import { Modal } from '../components/Modal'
 import { ChartGridPreview } from '../components/ChartGridPreview'
@@ -181,6 +183,16 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
   const [aiResult, setAiResult] = useState<AiSmartParamsResult | null>(null)
   const [aiMonitorEnabled, setAiMonitorEnabled] = useState(false)
   const [aiThesis, setAiThesis] = useState('')
+  // Goal-Based AI Planner state (Invest $ + Target Profit/Grid % -> Range + 1-click Apply)
+  const [goalInvest, setGoalInvest] = useState('250')
+  const [goalProfitPct, setGoalProfitPct] = useState('0.8')
+  const [goalLoading, setGoalLoading] = useState(false)
+  const [goalRes, setGoalRes] = useState<any | null>(null)
+  // Inline Ask AI Order Assistant chat state
+  const [chatOpen, setChatOpen] = useState(false)
+  const [chatInput, setChatInput] = useState('')
+  const [chatLoading, setChatLoading] = useState(false)
+  const [chatMsgs, setChatMsgs] = useState<{ role: 'user' | 'ai'; text: string; engine?: string; sources?: { title: string; url: string }[] }[]>([])
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [strategyModalOpen, setStrategyModalOpen] = useState(false)
@@ -421,6 +433,109 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
       toast.error(err?.message || 'AI Smart Parameters failed')
     } finally {
       setSmartLoading(false)
+    }
+  }
+
+  const handleGoalPlan = async () => {
+    const invVal = parseFloat(goalInvest) || numInvest || 250
+    const tpVal = parseFloat(goalProfitPct) || 0.8
+    setGoalLoading(true)
+    setGoalRes(null)
+    try {
+      const res = await apiRequest<any>('/api/ai/goal-plan', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: market.symbol,
+          investment: invVal,
+          target_profit_pct: tpVal,
+          leverage,
+          contracts_per_grid: numContracts,
+          direction: 'auto',
+          bot_type: botType,
+        }),
+      })
+      setGoalRes(res)
+      toast.success(`Goal plan ready: ${res.plan.grid_count} grids @ ~${res.plan.actual_net_profit_pct}% net/grid`)
+    } catch (err: any) {
+      toast.error(err?.message || 'Goal planner failed')
+    } finally {
+      setGoalLoading(false)
+    }
+  }
+
+  const handleApplyGoalPlan = () => {
+    if (!goalRes?.plan) return
+    const p = goalRes.plan
+    setInvestment(String(Math.ceil(p.recommended_investment || parseFloat(goalInvest) || 250)))
+    setBotType(p.bot_type)
+    setDirection(p.direction)
+    setSpacingType(p.spacing_type)
+    setLowerPrice(String(p.lower_price))
+    setUpperPrice(String(p.upper_price))
+    setGridCount(String(p.grid_count))
+    setLeverage(Math.min(p.leverage, market.max_leverage))
+    setOpenInitialPosition(Boolean(p.open_initial_position))
+    if (p.stop_loss != null) setStopLoss(String(p.stop_loss))
+    if (p.take_profit != null) setTakeProfit(String(p.take_profit))
+    if (p.adaptive) {
+      setAtrPeriod(String(p.adaptive.atr_period))
+      setVolInterval(p.adaptive.volatility_interval)
+      setVolMultiplier(String(p.adaptive.volatility_multiplier))
+      setMinSpacingPct(String(p.adaptive.min_grid_spacing_pct))
+      setMaxSpacingPct(String(p.adaptive.max_grid_spacing_pct))
+      setMaxActiveLevels(String(p.adaptive.max_active_grid_levels))
+      setShiftThresholdPct(String(p.adaptive.shift_threshold_pct))
+      setShiftCooldownSec(String(p.adaptive.shift_cooldown_sec))
+      setMaxDrawdownPct(String(p.adaptive.max_drawdown_pct))
+    }
+    setAiThesis(goalRes.explanation || '')
+    setGoalRes(null)
+    toast.success('Goal range & settings applied — review and click Create!')
+  }
+
+  const handleAskOrderAi = async (presetQ?: string) => {
+    const q = (presetQ ?? chatInput).trim()
+    if (!q || chatLoading) return
+    setChatOpen(true)
+    if (!presetQ) setChatInput('')
+    const nextHist = [...chatMsgs, { role: 'user' as const, text: q }]
+    setChatMsgs(nextHist)
+    setChatLoading(true)
+    try {
+      const res = await apiRequest<{ answer: string; engine: string; web_sources?: { title: string; url: string }[] }>('/api/ai/ask-order', {
+        method: 'POST',
+        body: JSON.stringify({
+          question: q,
+          order_context: {
+            symbol: market.symbol,
+            mark_price: market.mark_price,
+            bot_type: botType,
+            direction,
+            spacing_type: spacingType,
+            lower_price: numLow,
+            upper_price: numHigh,
+            grid_count: numGrids,
+            contracts_per_grid: numContracts,
+            contract_value: market.contract_value,
+            maker_fee_pct: market.maker_fee * 100,
+            investment: numInvest,
+            leverage,
+            margin_mode: marginMode,
+            stop_loss: numSL,
+            take_profit: numTP,
+            slippage_pct: numSlippage,
+            profit_net_pct: Number(calc.profitNetPct.toFixed(4)),
+            min_required_margin: Number(calc.minRequiredMargin.toFixed(2)),
+            free_balance: wallet.free_balance,
+          },
+          history: chatMsgs.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+        }),
+      })
+      setChatMsgs((prev) => [...prev, { role: 'ai', text: res.answer, engine: res.engine, sources: res.web_sources || [] }])
+    } catch (err: any) {
+      setChatMsgs((prev) => [...prev, { role: 'ai', text: err?.message || 'AI assistant error', engine: 'error' }])
+    } finally {
+      setChatLoading(false)
     }
   }
 
@@ -836,6 +951,49 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
 
               {/* Universal AI Smart Parameters Bar (works for ALL 5 bot types!) */}
               <div className="space-y-2">
+                {/* Goal-Based Quick Builder: How much to invest + Target % profit per grid -> exact range */}
+                <div className="rounded-xl border border-accent/30 bg-page p-2.5 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-accent inline-flex items-center gap-1">
+                      <Sparkles className="w-3.5 h-3.5" /> AI Goal Builder (Budget + Target %/Grid)
+                    </span>
+                    <span className="text-[10px] text-txt-muted">1-click apply</span>
+                  </div>
+                  <div className="grid grid-cols-12 gap-2 items-end">
+                    <div className="col-span-4">
+                      <label className="block text-[10px] text-txt-muted mb-0.5">Invest ($)</label>
+                      <input type="number" min={1} step="any" value={goalInvest} onChange={(e) => setGoalInvest(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs text-txt-primary" />
+                    </div>
+                    <div className="col-span-4">
+                      <label className="block text-[10px] text-txt-muted mb-0.5">Target % / grid</label>
+                      <input type="number" min={0.05} max={20} step="0.05" value={goalProfitPct} onChange={(e) => setGoalProfitPct(e.target.value)} className="w-full h-8 px-2 rounded-lg bg-input border border-border font-num text-xs text-txt-primary" />
+                    </div>
+                    <div className="col-span-4">
+                      <button type="button" onClick={handleGoalPlan} disabled={goalLoading} className="w-full h-8 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1">
+                        {goalLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                        {goalLoading ? 'Calc…' : 'Get Range'}
+                      </button>
+                    </div>
+                  </div>
+                  {goalRes?.plan && (
+                    <div className="rounded-lg border border-border bg-card p-2.5 space-y-2 text-[11px]">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-num">
+                        <div><span className="font-sans text-[10px] text-txt-muted block">Range</span><strong className="text-txt-primary">{fmtPrice(goalRes.plan.lower_price, market.tick_size)}–{fmtPrice(goalRes.plan.upper_price, market.tick_size)}</strong></div>
+                        <div><span className="font-sans text-[10px] text-txt-muted block">Grids / Dir</span><strong className="text-accent uppercase">{goalRes.plan.grid_count} · {goalRes.plan.direction}</strong></div>
+                        <div><span className="font-sans text-[10px] text-txt-muted block">Net % / Grid</span><strong className="text-profit">+{goalRes.plan.actual_net_profit_pct}%</strong></div>
+                        <div><span className="font-sans text-[10px] text-txt-muted block">Min Needed</span><strong className={goalRes.plan.fits_budget ? 'text-profit' : 'text-loss'}>${goalRes.plan.min_investment_required} {goalRes.plan.fits_budget ? '✓' : '↑'}</strong></div>
+                      </div>
+                      <p className="text-[11px] text-txt-muted leading-relaxed">{goalRes.explanation}</p>
+                      <div className="flex gap-2">
+                        <button type="button" onClick={handleApplyGoalPlan} className="flex-1 h-8 rounded-lg bg-accent hover:bg-accent-hover text-white font-bold text-xs">
+                          Apply Range &amp; Settings
+                        </button>
+                        <button type="button" onClick={() => setGoalRes(null)} className="h-8 px-3 rounded-lg bg-page border border-border text-xs text-txt-muted">Dismiss</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   onClick={handleSmartParams}
@@ -1268,6 +1426,85 @@ export function GridCreateModal({ market, onClose, initialSetup }: GridCreateMod
                 >
                   Create {activeType.name}
                 </button>
+              </div>
+
+              {/* Inline AI Order Assistant Q&A (Ask anything about this order on the same page!) */}
+              <div className="rounded-xl border border-border bg-page overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setChatOpen((v) => !v)}
+                  className="w-full px-3 py-2 flex items-center justify-between text-xs font-semibold text-txt-primary hover:bg-card/60"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-accent">
+                    <MessageSquare className="w-3.5 h-3.5" /> Ask AI anything about this order
+                  </span>
+                  <span className="text-[10px] text-txt-muted">{chatOpen ? 'Hide' : 'Open Chat'}</span>
+                </button>
+                {chatOpen && (
+                  <div className="border-t border-border p-2.5 space-y-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {['Is this setup safe?', 'What if price drops 10%?', 'Long, Short or Neutral?'].map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={() => handleAskOrderAi(q)}
+                          className="text-[10px] px-2 py-1 rounded-full bg-card border border-border text-txt-muted hover:text-accent hover:border-accent/40"
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                    {chatMsgs.length > 0 && (
+                      <div className="max-h-44 overflow-y-auto space-y-2 pr-1">
+                        {chatMsgs.map((m, i) => (
+                          <div key={i} className={`rounded-lg px-2.5 py-2 text-[11px] leading-relaxed ${m.role === 'user' ? 'bg-accent/15 border border-accent/25 text-txt-primary ml-6' : 'bg-card border border-border text-txt-primary mr-4'}`}>
+                            <span className="text-[9px] uppercase font-bold text-txt-muted block mb-0.5">
+                              {m.role === 'user' ? 'You' : `AI (${m.engine || 'gemini'})`}
+                            </span>
+                            <p className="whitespace-pre-line">{m.text}</p>
+                            {m.sources && m.sources.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1.5">
+                                {m.sources.map((s, si) => (
+                                  <a key={si} href={s.url} target="_blank" rel="noreferrer" className="text-[9px] inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-page border border-border text-txt-muted hover:text-accent max-w-[160px] truncate">
+                                    <span className="truncate">{s.title}</span><ExternalLink className="w-2 h-2 shrink-0" />
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                        {chatLoading && (
+                          <div className="text-[11px] text-accent inline-flex items-center gap-1.5 px-2">
+                            <Loader2 className="w-3 h-3 animate-spin" /> Thinking…
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={chatInput}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            handleAskOrderAi()
+                          }
+                        }}
+                        placeholder={`Ask about this ${market.symbol} order…`}
+                        className="flex-1 h-8 px-2.5 rounded-lg bg-input border border-border text-xs text-txt-primary focus:outline-none focus:border-accent"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleAskOrderAi()}
+                        disabled={chatLoading || !chatInput.trim()}
+                        className="h-8 px-3 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-45 text-white text-xs font-bold inline-flex items-center gap-1"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}

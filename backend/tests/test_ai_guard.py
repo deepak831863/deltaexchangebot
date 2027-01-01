@@ -145,3 +145,61 @@ async def test_ai_monitor_ignores_minor_news_and_stops_on_high_conf_market_wide(
     assert len(stopped_calls) == 1
     assert stopped_calls[0][1] is True  # close_position=True
     assert len(fake_db.ai_alerts.docs) == 1
+
+
+def test_goal_based_plan_matches_budget_and_target_net_profit():
+    from backend.ai_order_assistant import calculate_exact_goal_plan
+
+    plan = calculate_exact_goal_plan(
+        mark_price=100000.0,
+        investment=500.0,
+        target_profit_pct=0.8,
+        leverage=2,
+        max_leverage=50,
+        contracts_per_grid=1,
+        contract_value=0.001,
+        tick_size=0.5,
+        maker_fee=0.0002,
+        direction="neutral",
+        bot_type="futures_grid",
+    )
+    assert plan["lower_price"] < 100000.0 < plan["upper_price"]
+    # Exact gross step = 0.8 + 2*0.02 = 0.84% -> net after fees ~0.8%
+    assert plan["gross_step_pct"] == pytest.approx(0.84, abs=0.01)
+    assert plan["actual_net_profit_pct"] == pytest.approx(0.80, abs=0.03)
+    assert plan["per_level_margin"] == pytest.approx(50.0, abs=0.01)
+    assert plan["max_affordable_levels"] == 10
+    assert plan["grid_count"] <= 10
+
+
+@pytest.mark.asyncio
+async def test_ask_ai_about_order_fallback_without_key(monkeypatch):
+    from backend import ai_order_assistant
+
+    class FakeCursor:
+        def sort(self, *a, **k):
+            return self
+
+        async def to_list(self, length=None):
+            return []
+
+    class FakeCol:
+        def find(self, *a, **k):
+            return FakeCursor()
+
+    class FakeDB:
+        ai_alerts = FakeCol()
+
+    async def no_cfg():
+        return {}
+
+    monkeypatch.setattr(ai_order_assistant, "get_db", lambda: FakeDB())
+    monkeypatch.setattr(ai_order_assistant, "_get_ai_cfg", no_cfg)
+
+    res = await ai_order_assistant.ask_ai_about_order(
+        question="Is this safe?",
+        order_context={"symbol": "BTCUSD", "mark_price": 100000, "investment": 200, "min_required_margin": 150, "profit_net_pct": 0.45, "leverage": 2, "direction": "neutral"},
+    )
+    assert res["engine"] == "quant_fallback"
+    assert "BTCUSD" in res["answer"]
+    assert "positive edge" in res["answer"]

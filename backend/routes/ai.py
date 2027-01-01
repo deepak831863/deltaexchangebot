@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from backend.ai_observer import DEFAULT_MODEL, _get_ai_cfg, ai_observer, test_gemini_key
+from backend.ai_order_assistant import ask_ai_about_order, generate_goal_based_plan
 from backend.ai_recommender import generate_recommendations, get_latest_recommendations
 from backend.ai_smart_params import generate_ai_smart_params
 from backend.db import get_db, utcnow_iso
@@ -187,6 +188,54 @@ async def get_ai_smart_params(body: AiSmartParamsBody):
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"AI Smart Parameters error: {exc}")
+
+
+class GoalPlanBody(BaseModel):
+    symbol: str
+    investment: float = Field(..., gt=0)
+    target_profit_pct: float = Field(..., gt=0, le=20.0)
+    leverage: int = Field(2, ge=1, le=100)
+    contracts_per_grid: int = Field(1, ge=1)
+    direction: str = Field("auto", pattern="^(auto|long|short|neutral)$")
+    bot_type: str = Field("futures_grid", pattern="^(futures_grid|cross_margin_grid|futures_dca|futures_moon|adaptive_infinity_grid)$")
+
+
+@router.post("/goal-plan")
+async def ai_goal_plan(body: GoalPlanBody):
+    try:
+        return await generate_goal_based_plan(
+            symbol=body.symbol,
+            investment=body.investment,
+            target_profit_pct=body.target_profit_pct,
+            leverage=body.leverage,
+            contracts_per_grid=body.contracts_per_grid,
+            direction=body.direction,
+            bot_type=body.bot_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Goal planner error: {exc}")
+
+
+class AskOrderBody(BaseModel):
+    question: str = Field(..., min_length=1, max_length=1000)
+    order_context: dict[str, Any] = {}
+    history: list[dict[str, str]] = []
+
+
+@router.post("/ask-order")
+async def ai_ask_order(body: AskOrderBody):
+    try:
+        return await ask_ai_about_order(
+            question=body.question,
+            order_context=body.order_context,
+            history=body.history,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI Order Assistant error: {exc}")
 
 
 @router.get("/recommendations")

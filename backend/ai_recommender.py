@@ -207,8 +207,8 @@ def _score_and_plan_market(
         risks.append("Trend reversal below lower bound leaves a Long position in drawdown.")
         dca_params = None
     else:
-        # Sideways / choppy / near-range -> Neutral Futures Grid (safest for 1W–1M)
-        bot_type = "futures_grid"
+        # Sideways / choppy / near-range -> Adaptive Infinity Grid (best for deep-liquidity chop) or Neutral Futures Grid
+        bot_type = "adaptive_infinity_grid" if (er <= 0.22 and vol_m >= 5 and swing30 >= 8.0) else "futures_grid"
         direction = "neutral"
         spacing_type = "geometric" if swing30 >= 20 else "arithmetic"
         lev = min(2 if swing30 >= 22 else 3, max_lev)

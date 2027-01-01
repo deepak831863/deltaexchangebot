@@ -467,6 +467,37 @@ export interface AiSmartParamsResult {
     stop_loss: number | null
     take_profit: number | null
     open_initial_position: boolean
+    dca?: {
+      base_order_size: number
+      safety_order_size: number
+      max_safety_orders: number
+      price_deviation_pct: number
+      step_scale: number
+      volume_scale: number
+      take_profit_pct: number
+      stop_loss_pct: number
+      repeat_cycles: boolean
+    } | null
+    adaptive?: {
+      atr_period: number
+      volatility_interval: '5m' | '15m' | '1h' | '4h' | '1d'
+      volatility_multiplier: number
+      min_grid_spacing_pct: number
+      max_grid_spacing_pct: number
+      max_active_grid_levels: number
+      shift_threshold_pct: number
+      shift_cooldown_sec: number
+      max_drawdown_pct: number
+    } | null
+  }
+  budget_fit?: {
+    user_investment: number
+    min_investment_required: number
+    recommended_investment: number
+    per_level_margin: number
+    max_affordable_levels: number
+    fits_budget: boolean
+    shortfall: number
   }
   launch_split: {
     empty_level: number

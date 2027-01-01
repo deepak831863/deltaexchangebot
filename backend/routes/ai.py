@@ -170,6 +170,7 @@ class AiSmartParamsBody(BaseModel):
     investment: float = Field(100.0, gt=0)
     contracts_per_grid: int = Field(1, ge=1)
     extra_margin: float = Field(0.0, ge=0.0)
+    bot_type: str | None = None
 
 
 @router.post("/smart-params")
@@ -180,6 +181,7 @@ async def get_ai_smart_params(body: AiSmartParamsBody):
             investment=body.investment,
             contracts_per_grid=body.contracts_per_grid,
             extra_margin=body.extra_margin,
+            bot_type_hint=body.bot_type,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

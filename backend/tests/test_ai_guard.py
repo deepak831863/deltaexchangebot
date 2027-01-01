@@ -12,7 +12,7 @@ def test_extract_json_object_handles_fences():
 
 
 def test_safe_enforce_grid_math_clamps_fees_and_liquidation():
-    params, launch = _safe_enforce_grid_math(
+    params, launch, budget = _safe_enforce_grid_math(
         params={
             "bot_type": "futures_grid",
             "direction": "long",
@@ -41,6 +41,32 @@ def test_safe_enforce_grid_math_clamps_fees_and_liquidation():
     assert params["stop_loss"] < params["lower_price"]
     assert params["take_profit"] > params["upper_price"]
     assert launch["instant_margin_pct"] > 0
+    assert budget["min_investment_required"] > 0
+    assert budget["per_level_margin"] > 0
+
+
+def test_safe_enforce_supports_dca_and_adaptive_infinity_budget_fit():
+    dca_p, _, dca_budget = _safe_enforce_grid_math(
+        params={"bot_type": "futures_dca", "direction": "long", "leverage": 2, "lower_price": 90, "upper_price": 110},
+        mark_price=100.0, tick=0.01, cv=1.0, maker_fee=0.0002, max_lev=20, mm=0.5,
+        investment=100.0, contracts_per_grid=1, extra_margin=0.0, stats={"daily_atr_pct": 2.5},
+    )
+    assert dca_p["bot_type"] == "futures_dca"
+    assert dca_p["dca"] is not None
+    assert dca_p["dca"]["max_safety_orders"] >= 2
+    assert dca_budget["min_investment_required"] > 0
+
+    inf_p, _, inf_budget = _safe_enforce_grid_math(
+        params={"bot_type": "adaptive_infinity_grid", "direction": "long", "leverage": 2},
+        mark_price=100000.0, tick=0.5, cv=0.001, maker_fee=0.0002, max_lev=50, mm=0.5,
+        investment=500.0, contracts_per_grid=1, extra_margin=0.0, stats={"daily_atr_pct": 2.0},
+    )
+    assert inf_p["bot_type"] == "adaptive_infinity_grid"
+    assert inf_p["direction"] == "neutral"
+    assert inf_p["open_initial_position"] is False
+    assert inf_p["adaptive"] is not None
+    assert inf_p["adaptive"]["min_grid_spacing_pct"] < inf_p["adaptive"]["max_grid_spacing_pct"]
+    assert inf_budget["max_affordable_levels"] == 10  # $500 / ($100k*0.001/2 = $50) = 10 levels!
 
 
 @pytest.mark.asyncio

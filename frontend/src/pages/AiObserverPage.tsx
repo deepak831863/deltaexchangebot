@@ -42,6 +42,7 @@ const BOT_LABELS: Record<string, string> = {
   cross_margin_grid: 'Cross Margin Grid',
   futures_dca: 'Futures DCA Bot',
   futures_moon: 'Futures Moon',
+  adaptive_infinity_grid: 'Adaptive Infinity Grid',
 }
 
 function formatDateTime(val?: string | null): string {

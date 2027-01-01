@@ -48,6 +48,45 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _compute_budget_fit(
+    bot_type: str,
+    mark_price: float,
+    cv: float,
+    leverage: int,
+    contracts_per_grid: int,
+    investment: float,
+    grid_count: int,
+    levels: list[float] | None = None,
+    dca_min_margin: float = 0.0,
+) -> dict[str, Any]:
+    """Compute exact minimum investment required & how many levels the user's budget can fill."""
+    lev = max(1, int(leverage))
+    cpg = max(1, int(contracts_per_grid))
+    per_level_margin = (mark_price * cpg * cv) / float(lev)
+    max_affordable_levels = int(investment / per_level_margin) if per_level_margin > 0 else 0
+
+    if bot_type == "futures_dca":
+        min_inv = dca_min_margin
+    elif bot_type == "adaptive_infinity_grid":
+        min_inv = per_level_margin * max(4, min(grid_count, 24))
+    elif levels:
+        min_inv = sum(p * cpg * cv for p in levels) / float(lev)
+    else:
+        min_inv = per_level_margin * max(4, grid_count)
+
+    fits = investment >= min_inv
+    shortfall = max(0.0, min_inv - investment)
+    return {
+        "user_investment": round(investment, 2),
+        "min_investment_required": round(min_inv, 2),
+        "recommended_investment": round(min_inv * 1.15, 2),
+        "per_level_margin": round(per_level_margin, 4),
+        "max_affordable_levels": max(0, max_affordable_levels),
+        "fits_budget": fits,
+        "shortfall": round(shortfall, 2),
+    }
+
+
 def _safe_enforce_grid_math(
     params: dict[str, Any],
     mark_price: float,
@@ -59,14 +98,19 @@ def _safe_enforce_grid_math(
     investment: float,
     contracts_per_grid: int,
     extra_margin: float,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Clamp & verify AI parameters with exact grid math (no negative fee edge or liq in range)."""
+    stats: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Clamp & verify AI parameters with exact grid math across ALL 5 bot types."""
     bot_type = str(params.get("bot_type") or "futures_grid").lower()
-    if bot_type not in ("futures_grid", "futures_moon", "futures_dca"):
+    if bot_type not in ("futures_grid", "cross_margin_grid", "futures_moon", "futures_dca", "adaptive_infinity_grid"):
         bot_type = "futures_grid"
 
     direction = str(params.get("direction") or "neutral").lower()
     if bot_type == "futures_moon":
+        direction = "long"
+    elif bot_type == "adaptive_infinity_grid":
+        direction = "neutral"
+    elif bot_type == "futures_dca" and direction not in ("long", "short"):
         direction = "long"
     elif direction not in ("long", "short", "neutral"):
         direction = "neutral"
@@ -75,16 +119,16 @@ def _safe_enforce_grid_math(
     if spacing not in ("arithmetic", "geometric"):
         spacing = "arithmetic"
 
-    lower = float(params.get("lower_price") or mark_price * 0.90)
-    upper = float(params.get("upper_price") or mark_price * 1.10)
+    lower = float(params.get("lower_price") or mark_price * (0.70 if bot_type == "futures_moon" else 0.90))
+    upper = float(params.get("upper_price") or mark_price * (2.50 if bot_type == "futures_moon" else 1.10))
     if lower <= 0 or lower >= mark_price:
         lower = mark_price * (0.70 if bot_type == "futures_moon" else 0.90)
     if upper <= mark_price:
-        upper = mark_price * (1.80 if bot_type == "futures_moon" else 1.10)
+        upper = mark_price * (2.50 if bot_type == "futures_moon" else 1.10)
     lower = snap_price(max(tick, lower), tick)
     upper = snap_price(max(lower + tick * 4, upper), tick)
 
-    grid_count = int(max(4, min(100, int(params.get("grid_count") or 16))))
+    grid_count = int(max(4, min(100, int(params.get("grid_count") or (60 if bot_type == "futures_moon" else 16)))))
     leverage = int(max(1, min(max_lev, int(params.get("leverage") or 2))))
 
     # Auto-reduce grid count until net profit per pair after BOTH maker fees > 0
@@ -104,6 +148,71 @@ def _safe_enforce_grid_math(
         if liq is None or not (lower <= liq <= upper):
             break
         leverage -= 1
+
+    # Tailored DCA parameters
+    dca_params: dict[str, Any] | None = None
+    dca_min_margin = 0.0
+    if bot_type == "futures_dca":
+        from backend.dca_engine import build_dca_ladder
+
+        daily_atr = float((stats or {}).get("daily_atr_pct") or 2.0)
+        dev_pct = round(max(0.5, min(5.0, float((params.get("dca") or {}).get("price_deviation_pct") or max(1.2, daily_atr * 0.7)))), 1)
+        max_so = int(max(2, min(10, int((params.get("dca") or {}).get("max_safety_orders") or 4))))
+        tp_pct = round(max(0.6, min(10.0, float((params.get("dca") or {}).get("take_profit_pct") or max(1.2, dev_pct * 0.8)))), 1)
+        sl_pct = round(max(5.0, min(50.0, float((params.get("dca") or {}).get("stop_loss_pct") or 18.0))), 1)
+        ladder = build_dca_ladder(
+            entry_price=mark_price,
+            direction=direction,
+            base_order_size=max(1, contracts_per_grid),
+            safety_order_size=max(1, contracts_per_grid),
+            max_safety_orders=max_so,
+            price_deviation_pct=dev_pct,
+            step_scale=1.0,
+            volume_scale=1.5,
+            take_profit_pct=tp_pct,
+            contract_value=cv,
+            leverage=leverage,
+            tick_size=tick,
+        )
+        dca_min_margin = float(ladder["min_required_margin"])
+        dca_params = {
+            "base_order_size": max(1, contracts_per_grid),
+            "safety_order_size": max(1, contracts_per_grid),
+            "max_safety_orders": max_so,
+            "price_deviation_pct": dev_pct,
+            "step_scale": 1.0,
+            "volume_scale": 1.5,
+            "take_profit_pct": tp_pct,
+            "stop_loss_pct": sl_pct,
+            "repeat_cycles": True,
+        }
+
+    # Tailored Adaptive Infinity Grid parameters
+    adaptive_params: dict[str, Any] | None = None
+    if bot_type == "adaptive_infinity_grid":
+        daily_atr = float((stats or {}).get("daily_atr_pct") or 1.8)
+        fee_floor = round(2.0 * maker_fee * 100.0 + 0.15, 2)
+        min_sp = round(max(fee_floor, min(1.5, daily_atr * 0.25)), 2)
+        max_sp = round(max(min_sp + 0.5, min(6.0, daily_atr * 1.4)), 2)
+        per_lvl = (mark_price * max(1, contracts_per_grid) * cv) / float(max(1, leverage))
+        max_fit = int(investment / per_lvl) if per_lvl > 0 else 12
+        max_lvls = int(max(6, min(32, max_fit if max_fit >= 6 else 12)))
+        grid_count = min(grid_count, max_lvls)
+        if grid_count % 2 != 0:
+            grid_count = max(4, grid_count - 1)
+        lower = snap_price(max(tick, mark_price * ((1.0 - min_sp / 100.0) ** (grid_count // 2))), tick)
+        upper = snap_price(mark_price * ((1.0 + min_sp / 100.0) ** (grid_count // 2)), tick)
+        adaptive_params = {
+            "atr_period": 14,
+            "volatility_interval": "1h",
+            "volatility_multiplier": 0.5,
+            "min_grid_spacing_pct": min_sp,
+            "max_grid_spacing_pct": max_sp,
+            "max_active_grid_levels": max_lvls,
+            "shift_threshold_pct": round(max(0.6, min(2.5, min_sp * 2.0)), 2),
+            "shift_cooldown_sec": 300,
+            "max_drawdown_pct": 18.0,
+        }
 
     sl = params.get("stop_loss")
     tp = params.get("take_profit")
@@ -131,7 +240,8 @@ def _safe_enforce_grid_math(
     else:
         tp = snap_price(max(tick, lower * 0.97) if direction == "short" else upper * 1.03, tick)
 
-    open_init = direction in ("long", "short") and bot_type != "futures_dca"
+    open_init = direction in ("long", "short") and bot_type not in ("futures_dca", "adaptive_infinity_grid")
+    final_levels = linspace_levels(lower, upper, grid_count, tick, spacing_type=spacing)
     launch = estimate_pionex_grid_launch(
         lower_price=lower,
         upper_price=upper,
@@ -147,6 +257,17 @@ def _safe_enforce_grid_math(
         maker_fee=maker_fee,
         maintenance_margin_pct=mm,
         extra_margin=extra_margin,
+    )
+    budget_fit = _compute_budget_fit(
+        bot_type=bot_type,
+        mark_price=mark_price,
+        cv=cv,
+        leverage=leverage,
+        contracts_per_grid=contracts_per_grid,
+        investment=investment,
+        grid_count=grid_count,
+        levels=final_levels,
+        dca_min_margin=dca_min_margin,
     )
     instant_margin_pct = round((launch["estimate_margin_used"] / max(1.0, investment)) * 100.0, 1) if open_init else 0.0
     if open_init and launch["buys_below"] + launch["sells_above"] > 0:
@@ -170,8 +291,10 @@ def _safe_enforce_grid_math(
         "stop_loss": sl,
         "take_profit": tp,
         "open_initial_position": open_init,
+        "dca": dca_params,
+        "adaptive": adaptive_params,
     }
-    return cleaned, launch
+    return cleaned, launch, budget_fit
 
 
 def _quant_baseline(
@@ -268,6 +391,7 @@ async def generate_ai_smart_params(
     investment: float = 100.0,
     contracts_per_grid: int = 1,
     extra_margin: float = 0.0,
+    bot_type_hint: str | None = None,
 ) -> dict[str, Any]:
     """Deep-research 1W–1M smart parameters using Gemini + Google Search Grounding."""
     market = await market_service.get_market(symbol)
@@ -291,7 +415,16 @@ async def generate_ai_smart_params(
     ).sort("created_at", -1).to_list(length=12)
 
     base = _quant_baseline(market, candles_1d, news_items)
-    chosen_params = base["params"]
+    chosen_params = dict(base["params"])
+    if bot_type_hint in ("futures_grid", "cross_margin_grid", "futures_dca", "futures_moon", "adaptive_infinity_grid"):
+        chosen_params["bot_type"] = bot_type_hint
+        if bot_type_hint == "futures_moon":
+            chosen_params["direction"] = "long"
+            chosen_params["spacing_type"] = "geometric"
+        elif bot_type_hint == "adaptive_infinity_grid":
+            chosen_params["direction"] = "neutral"
+        elif bot_type_hint == "futures_dca" and chosen_params["direction"] == "neutral":
+            chosen_params["direction"] = "long"
     basis = base["basis"]
     catalysts = base["catalysts"]
     risks = base["risks"]
@@ -369,8 +502,9 @@ async def generate_ai_smart_params(
                         if len(web_sources) >= 6:
                             break
                     if parsed:
+                        final_bt = bot_type_hint if bot_type_hint in ("futures_grid", "cross_margin_grid", "futures_dca", "futures_moon", "adaptive_infinity_grid") else parsed.get("bot_type", base["params"]["bot_type"])
                         chosen_params = {
-                            "bot_type": parsed.get("bot_type", base["params"]["bot_type"]),
+                            "bot_type": final_bt,
                             "direction": parsed.get("direction", base["params"]["direction"]),
                             "spacing_type": parsed.get("spacing_type", base["params"]["spacing_type"]),
                             "lower_price": parsed.get("lower_price", base["params"]["lower_price"]),
@@ -394,7 +528,7 @@ async def generate_ai_smart_params(
         except Exception as exc:
             errors_log.warning("AI Smart Parameters Gemini fallback for %s: %s", symbol, exc)
 
-    safe_params, launch_split = _safe_enforce_grid_math(
+    safe_params, launch_split, budget_fit = _safe_enforce_grid_math(
         params=chosen_params,
         mark_price=mp,
         tick=tick,
@@ -405,9 +539,10 @@ async def generate_ai_smart_params(
         investment=investment,
         contracts_per_grid=contracts_per_grid,
         extra_margin=extra_margin,
+        stats=base["stats"],
     )
 
-    conn_log.info("AI Smart Params %s -> %s %s [%s–%s] %d grids %dx (%s)", market["symbol"], safe_params["bot_type"], safe_params["direction"], safe_params["lower_price"], safe_params["upper_price"], safe_params["grid_count"], safe_params["leverage"], engine)
+    conn_log.info("AI Smart Params %s -> %s %s [%s–%s] %d grids %dx min=$%.2f (%s)", market["symbol"], safe_params["bot_type"], safe_params["direction"], safe_params["lower_price"], safe_params["upper_price"], safe_params["grid_count"], safe_params["leverage"], budget_fit["min_investment_required"], engine)
     return {
         "symbol": market["symbol"],
         "mark_price": mp,
@@ -418,6 +553,7 @@ async def generate_ai_smart_params(
         "summary": summary,
         "params": safe_params,
         "launch_split": launch_split,
+        "budget_fit": budget_fit,
         "stats": base["stats"],
         "basis": basis,
         "catalysts": catalysts,
